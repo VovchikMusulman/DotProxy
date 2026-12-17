@@ -36,7 +36,7 @@ data class DpiStrategy(
 
 @Serializable
 data class StrategyCatalog(
-    val version: Int = 1,
+    val version: Int = 2,
     @SerialName("updated_at") val updatedAt: String = "",
     val description: String = "",
     val strategies: List<DpiStrategy> = emptyList()
@@ -46,6 +46,7 @@ data class StrategyCatalog(
 data class NetworkProfileRecord(
     val strategyId: String,
     val useFallback: Boolean = false,
+    val metaUseFallback: Boolean = false,
     val latencyMs: Long = 0,
     val verifiedAtEpochMs: Long = 0
 )
@@ -65,6 +66,16 @@ data class AppSettings(
         const val DEFAULT_STRATEGIES_URL =
             "https://raw.githubusercontent.com/VovchikMusulman/DotProxy/main/strategies.json"
         const val DEFAULT_GITHUB_REPO = "VovchikMusulman/DotProxy"
+
+        val META_PACKAGES: Set<String> = setOf(
+            // WhatsApp
+            "com.whatsapp",
+            "com.whatsapp.w4b",
+            // Instagram & Threads
+            "com.instagram.android",
+            "com.instagram.lite",
+            "com.instagram.barcelona"
+        )
 
         val DEFAULT_TARGET_PACKAGES: Set<String> = setOf(
             // YouTube & Android TV YouTube clients
@@ -92,7 +103,7 @@ data class AppSettings(
             "com.opera.browser",
             "com.sec.android.app.sbrowser",
             "com.phlox.tvwebbrowser"           // TV Bro
-        )
+        ) + META_PACKAGES
     }
 }
 
@@ -101,9 +112,12 @@ data class RuntimeSnapshot(
     val statusText: String = "Отключено",
     val youtubeStatus: ServiceStatus = ServiceStatus.UNKNOWN,
     val telegramStatus: ServiceStatus = ServiceStatus.UNKNOWN,
+    val whatsappStatus: ServiceStatus = ServiceStatus.UNKNOWN,
+    val instagramStatus: ServiceStatus = ServiceStatus.UNKNOWN,
     val activeStrategyName: String = "",
     val activeNetworkKey: String = "",
     val usingFallbackProxy: Boolean = false,
+    val metaUsingFallback: Boolean = false,
     val usingTgWorker: Boolean = false,
     val lastError: String? = null
 )

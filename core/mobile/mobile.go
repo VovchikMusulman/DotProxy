@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"dotproxy/core/doh"
 	"dotproxy/core/fallback"
 	"dotproxy/core/router"
 	"dotproxy/core/tgws"
@@ -72,7 +73,7 @@ func StopProtectServer() {
 	}
 }
 
-// Start launches the gVisor TUN stack + router + embedded tg-ws-proxy.
+// Start launches the gVisor TUN stack + router + embedded tg-ws-proxy + DoH.
 func Start(
 	tunFD int32,
 	mtu int32,
@@ -81,6 +82,7 @@ func Start(
 	tgCFWorkerURL string,
 	fallbackURI string,
 	useFallback bool,
+	metaUseFallback bool,
 	protector Protector,
 	listener EventListener,
 ) error {
@@ -104,6 +106,7 @@ func Start(
 		TgCFWorkerURL:   tgCFWorkerURL,
 		FallbackURI:     fallbackURI,
 		UseFallback:     useFallback,
+		MetaUseFallback: metaUseFallback,
 	}, protector, logFn)
 
 	eng, err := tun.Start(int(tunFD), int(mtu), r)
@@ -123,6 +126,7 @@ func UpdateConfig(
 	tgCFWorkerURL string,
 	fallbackURI string,
 	useFallback bool,
+	metaUseFallback bool,
 ) {
 	mu.Lock()
 	r := curRouter
@@ -134,6 +138,7 @@ func UpdateConfig(
 			TgCFWorkerURL:   tgCFWorkerURL,
 			FallbackURI:     fallbackURI,
 			UseFallback:     useFallback,
+			MetaUseFallback: metaUseFallback,
 		})
 	}
 }
@@ -231,6 +236,66 @@ func ProbeYouTubeThroughFallback(fallbackURI string, protector Protector, timeou
 	res := probeYouTubeWithDialer(ctx, fb.DialContext)
 	res.UsedFallback = true
 	return res
+}
+
+// ProbeURLThroughFallback tests reachability of a specific HTTPS URL (e.g. Instagram/WhatsApp)
+// through the configured external fallback proxy URI.
+func ProbeURLThroughFallback(targetURL string, fallbackURI string, protector Protector, timeoutMs int32) *ProbeResult {
+	if timeoutMs <= 0 {
+		timeoutMs = 7000
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	r := router.New(router.Config{}, protector, nil)
+	fb, err := fallback.Parse(fallbackURI, r.ProtectedDial)
+	if err != nil || fb == nil {
+		if err == nil {
+			err = errors.New("empty fallback URI")
+		}
+		return &ProbeResult{Success: false, Error: err.Error()}
+	}
+
+	start := time.Now()
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext:         fb.DialContext,
+			TLSHandshakeTimeout: 4 * time.Second,
+			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+			DisableKeepAlives:   true,
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return &ProbeResult{Success: false, Error: err.Error()}
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return &ProbeResult{Success: false, Error: err.Error()}
+	}
+	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
+	_ = resp.Body.Close()
+
+	return &ProbeResult{
+		Success:      true,
+		LatencyMs:    time.Since(start).Milliseconds(),
+		BytesRead:    n,
+		UsedFallback: true,
+	}
+}
+
+// ResolveIPv4DoH resolves a hostname to a comma-separated list of IPv4 addresses via RFC 8484 DoH
+// (1.1.1.1 / 8.8.8.8), immune to ISP DNS spoofing.
+func ResolveIPv4DoH(hostname string, protector Protector) string {
+	r := router.New(router.Config{}, protector, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ips, err := doh.LookupIPv4(ctx, hostname, r.ProtectedDial)
+	if err != nil || len(ips) == 0 {
+		return ""
+	}
+	return ips
 }
 
 func probeYouTubeWithDialer(ctx context.Context, dialCtx func(context.Context, string, string) (net.Conn, error)) *ProbeResult {

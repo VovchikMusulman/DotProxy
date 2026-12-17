@@ -124,6 +124,8 @@ class DotProxyVpnService : VpnService() {
                     statusText = if (forceRescan) "Ищем новый профиль…" else "Подбираем настройки…",
                     youtubeStatus = ServiceStatus.CHECKING,
                     telegramStatus = ServiceStatus.CHECKING,
+                    whatsappStatus = ServiceStatus.CHECKING,
+                    instagramStatus = ServiceStatus.CHECKING,
                     activeNetworkKey = currentNetworkKey,
                     lastError = null
                 )
@@ -184,6 +186,7 @@ class DotProxyVpnService : VpnService() {
                         settings.tgCfWorkerUrl,
                         settings.fallbackProxyUri,
                         pick.useFallbackProxy,
+                        pick.metaUseFallback,
                         protector,
                         goLogger
                     )
@@ -205,18 +208,24 @@ class DotProxyVpnService : VpnService() {
                     dropQuic,
                     settings.tgCfWorkerUrl,
                     settings.fallbackProxyUri,
-                    pick.useFallbackProxy
+                    pick.useFallbackProxy,
+                    pick.metaUseFallback
                 )
             }
 
-            val bothOk = pick.youtubeStatus in setOf(ServiceStatus.OK, ServiceStatus.FALLBACK) &&
-                pick.telegramStatus in setOf(ServiceStatus.OK, ServiceStatus.FALLBACK)
+            val ytOk = pick.youtubeStatus in setOf(ServiceStatus.OK, ServiceStatus.FALLBACK)
+            val tgOk = pick.telegramStatus in setOf(ServiceStatus.OK, ServiceStatus.FALLBACK)
+            val waOk = pick.whatsappStatus in setOf(ServiceStatus.OK, ServiceStatus.FALLBACK)
+            val igOk = pick.instagramStatus in setOf(ServiceStatus.OK, ServiceStatus.FALLBACK)
+            val allFourOk = ytOk && tgOk && waOk && igOk
+            val coreOk = ytOk && tgOk
+
             val statusLabel = when {
-                bothOk -> "Всё работает"
-                pick.telegramStatus != ServiceStatus.FAILED && pick.youtubeStatus == ServiceStatus.FAILED ->
-                    "Telegram работает, YouTube ограничен"
-                pick.youtubeStatus != ServiceStatus.FAILED ->
-                    "YouTube работает"
+                allFourOk -> "Всё работает"
+                coreOk && waOk && !igOk -> "Работает (для Instagram нужен прокси)"
+                coreOk -> "YouTube и Telegram работают"
+                tgOk && !ytOk -> "Telegram работает, YouTube ограничен"
+                ytOk -> "YouTube работает"
                 else -> "Подключено (ограниченный доступ)"
             }
 
@@ -228,7 +237,7 @@ class DotProxyVpnService : VpnService() {
 
             SettingsRepository.updateRuntime {
                 it.copy(
-                    state = if (bothOk || pick.youtubeStatus != ServiceStatus.FAILED || pick.telegramStatus != ServiceStatus.FAILED) {
+                    state = if (ytOk || tgOk || waOk || igOk) {
                         ConnectionState.CONNECTED
                     } else {
                         ConnectionState.ERROR
@@ -236,9 +245,12 @@ class DotProxyVpnService : VpnService() {
                     statusText = statusLabel,
                     youtubeStatus = pick.youtubeStatus,
                     telegramStatus = pick.telegramStatus,
+                    whatsappStatus = pick.whatsappStatus,
+                    instagramStatus = pick.instagramStatus,
                     activeStrategyName = strategyTitle,
                     activeNetworkKey = currentNetworkKey,
                     usingFallbackProxy = pick.useFallbackProxy,
+                    metaUsingFallback = pick.metaUseFallback,
                     usingTgWorker = pick.usingTgWorker,
                     lastError = pick.diagnosticNote
                 )
@@ -358,8 +370,11 @@ class DotProxyVpnService : VpnService() {
                     statusText = "Отключено",
                     youtubeStatus = ServiceStatus.UNKNOWN,
                     telegramStatus = ServiceStatus.UNKNOWN,
+                    whatsappStatus = ServiceStatus.UNKNOWN,
+                    instagramStatus = ServiceStatus.UNKNOWN,
                     activeStrategyName = "",
                     usingFallbackProxy = false,
+                    metaUsingFallback = false,
                     usingTgWorker = false,
                     lastError = null
                 )

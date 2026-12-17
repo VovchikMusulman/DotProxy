@@ -10,7 +10,9 @@ import (
 	"syscall"
 	"time"
 
+	"dotproxy/core/doh"
 	"dotproxy/core/fallback"
+	"dotproxy/core/meta"
 	"dotproxy/core/tgws"
 
 	xproxy "golang.org/x/net/proxy"
@@ -30,10 +32,11 @@ type Protector interface {
 // Config holds live routing parameters that can be hot-swapped without restarting TUN.
 type Config struct {
 	ByeDpiSocksAddr string // e.g. "127.0.0.1:10808"
-	DropQUIC        bool   // Drop UDP/443 so YouTube falls back to TCP/TLS
+	DropQUIC        bool   // Drop UDP/443 so YouTube/Instagram/WhatsApp fall back to TCP/TLS
 	TgCFWorkerURL   string // Optional Cloudflare Worker wss:// URL for Telegram
 	FallbackURI     string // Optional SOCKS5/HTTP(S)/VLESS-WS fallback URI
-	UseFallback     bool   // Route non-Telegram TCP via FallbackURI instead of ByeDPI
+	UseFallback     bool   // Route all non-Telegram TCP via FallbackURI
+	MetaUseFallback bool   // Route Meta (Instagram/WhatsApp) subnets via FallbackURI when IP-blocked
 }
 
 // Stats tracks live counters for diagnostics and UI.
@@ -45,13 +48,14 @@ type Stats struct {
 	ActiveConnections   atomic.Int64
 }
 
-// Router dispatches intercepted TUN TCP & UDP flows to tg-ws-proxy, ByeDPI, or fallback.
+// Router dispatches intercepted TUN TCP & UDP flows to tg-ws-proxy, ByeDPI, DoH, or fallback.
 type Router struct {
 	mu             sync.RWMutex
 	cfg            Config
 	fallbackDialer fallback.Dialer
 	protector      Protector
 	resolver       *net.Resolver
+	dohResolver    *doh.Resolver
 	dnsIdx         atomic.Uint32
 	logFn          func(string)
 	Stats          Stats
@@ -62,6 +66,7 @@ func New(cfg Config, protector Protector, logFn func(string)) *Router {
 		protector: protector,
 		logFn:     logFn,
 	}
+	r.dohResolver = doh.New(r.rawProtectedDial)
 	r.resolver = &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -177,8 +182,9 @@ func (r *Router) HandleTCP(ctx context.Context, client net.Conn, dstIP net.IP, d
 	defer client.Close()
 	target := net.JoinHostPort(dstIP.String(), fmt.Sprintf("%d", dstPort))
 
-	// 2. Fallback proxy mode (when local DPI failed to unblock YouTube)
-	if cfg.UseFallback && fb != nil {
+	// 2. Fallback proxy mode (either global fallback, or selective Meta IP-ban fallback)
+	shouldUseFallback := cfg.UseFallback || (cfg.MetaUseFallback && meta.IsMetaIP(dstIP))
+	if shouldUseFallback && fb != nil {
 		r.Stats.FallbackConnections.Add(1)
 		remote, err := fb.DialContext(ctx, "tcp", target)
 		if err != nil {
@@ -216,9 +222,39 @@ func (r *Router) HandleUDP(ctx context.Context, client net.Conn, dstIP net.IP, d
 	dropQuic := r.cfg.DropQUIC
 	r.mu.RUnlock()
 
-	// Drop QUIC (UDP/443) for non-Telegram traffic so YouTube uses TCP/TLS through ByeDPI.
+	// Drop QUIC (UDP/443) for non-Telegram traffic so YouTube/IG/WA use TCP/TLS through ByeDPI.
 	if dstPort == 443 && dropQuic && !tgws.IsTelegramIP(dstIP) {
 		r.Stats.QuicDropped.Add(1)
+		return
+	}
+
+	// Transparent DNS-over-HTTPS (UDP/53) interception to defeat ISP DNS poisoning
+	// of Instagram, WhatsApp, and YouTube, and strip unreachable AAAA records.
+	if dstPort == 53 && r.dohResolver != nil {
+		_ = client.SetDeadline(time.Now().Add(6 * time.Second))
+		buf := make([]byte, 4096)
+		n, err := client.Read(buf)
+		if err != nil || n < 12 {
+			return
+		}
+		resp, dohErr := r.dohResolver.Exchange(ctx, buf[:n], true)
+		if dohErr == nil && len(resp) >= 12 {
+			_, _ = client.Write(resp)
+			return
+		}
+		// Fall through to protected UDP DNS if DoH endpoint was unreachable
+		target := net.JoinHostPort(dstIP.String(), "53")
+		remote, rErr := r.ProtectedDial(ctx, "udp", target)
+		if rErr != nil {
+			return
+		}
+		defer remote.Close()
+		_ = remote.SetDeadline(time.Now().Add(4 * time.Second))
+		_, _ = remote.Write(buf[:n])
+		rn, rErr := remote.Read(buf)
+		if rErr == nil && rn > 0 {
+			_, _ = client.Write(buf[:rn])
+		}
 		return
 	}
 

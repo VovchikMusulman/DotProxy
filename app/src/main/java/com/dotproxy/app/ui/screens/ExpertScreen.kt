@@ -144,7 +144,7 @@ fun ExpertScreen(
             ExpertTextField(
                 value = fallbackUri,
                 onValueChange = { fallbackUri = it },
-                label = "Резервный прокси для YouTube",
+                label = "Резервный прокси (Instagram при IP-бане / фолбэк YouTube)",
                 placeholder = "socks5://... или https://... или vless://..."
             )
         }

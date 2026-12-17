@@ -51,7 +51,7 @@ class SettingsRepository(private val context: Context) {
             fallbackProxyUri = prefs[Keys.FALLBACK_URI] ?: "",
             remoteStrategiesUrl = prefs[Keys.REMOTE_STRATEGIES_URL] ?: AppSettings.DEFAULT_STRATEGIES_URL,
             githubReleasesRepo = prefs[Keys.GITHUB_REPO] ?: AppSettings.DEFAULT_GITHUB_REPO,
-            allowedPackages = prefs[Keys.ALLOWED_PACKAGES] ?: AppSettings.DEFAULT_TARGET_PACKAGES,
+            allowedPackages = (prefs[Keys.ALLOWED_PACKAGES] ?: AppSettings.DEFAULT_TARGET_PACKAGES) + AppSettings.META_PACKAGES,
             manualStrategyId = prefs[Keys.MANUAL_STRATEGY_ID]?.ifBlank { null }
         )
     }

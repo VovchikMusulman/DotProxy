@@ -79,6 +79,7 @@ fun MainScreen(
             .background(DotifyColors.Background)
     ) {
         val isTvLayout = maxWidth > maxHeight && maxWidth >= 600.dp
+        val isWidePill = maxWidth >= 520.dp
 
         // Dotify animated background
         DotifyPulseCanvas(
@@ -98,6 +99,9 @@ fun MainScreen(
             TopStatusPill(
                 youtubeStatus = runtime.youtubeStatus,
                 telegramStatus = runtime.telegramStatus,
+                whatsappStatus = runtime.whatsappStatus,
+                instagramStatus = runtime.instagramStatus,
+                wideLabels = isWidePill,
                 onBrandTap = {
                     secretTapCount++
                     if (secretTapCount >= 5) {
@@ -206,6 +210,9 @@ fun MainScreen(
 private fun TopStatusPill(
     youtubeStatus: ServiceStatus,
     telegramStatus: ServiceStatus,
+    whatsappStatus: ServiceStatus,
+    instagramStatus: ServiceStatus,
+    wideLabels: Boolean,
     onBrandTap: () -> Unit
 ) {
     Surface(
@@ -214,9 +221,9 @@ private fun TopStatusPill(
         border = BorderStroke(1.dp, DotifyColors.BorderHairline)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = if (wideLabels) 18.dp else 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (wideLabels) 14.dp else 10.dp)
         ) {
             Text(
                 text = "DotProxy",
@@ -231,8 +238,10 @@ private fun TopStatusPill(
                     .background(DotifyColors.BorderHairline)
             )
 
-            ServiceDotIndicator(label = "YouTube", status = youtubeStatus)
-            ServiceDotIndicator(label = "Telegram", status = telegramStatus)
+            ServiceDotIndicator(label = if (wideLabels) "YouTube" else "YT", status = youtubeStatus)
+            ServiceDotIndicator(label = if (wideLabels) "Telegram" else "TG", status = telegramStatus)
+            ServiceDotIndicator(label = if (wideLabels) "WhatsApp" else "WA", status = whatsappStatus)
+            ServiceDotIndicator(label = if (wideLabels) "Instagram" else "IG", status = instagramStatus)
         }
     }
 }
