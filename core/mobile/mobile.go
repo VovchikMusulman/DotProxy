@@ -217,44 +217,49 @@ func probeYouTubeWithDialer(ctx context.Context, dialCtx func(context.Context, s
 		},
 	}
 
+	doGet := func(url string) (*http.Response, error) {
+		var lastErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0")
+			resp, err := client.Do(req)
+			if err == nil {
+				return resp, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+
 	// 1. Control check: youtube.com/generate_204
-	req1, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.youtube.com/generate_204", nil)
-	req1.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0")
-	resp1, err := client.Do(req1)
+	resp1, err := doGet("https://www.youtube.com/generate_204")
 	if err != nil {
 		return &ProbeResult{Success: false, Error: fmt.Sprintf("youtube.com: %v", err)}
 	}
 	_ = resp1.Body.Close()
-	if resp1.StatusCode != http.StatusNoContent && resp1.StatusCode != http.StatusOK {
-		return &ProbeResult{Success: false, Error: fmt.Sprintf("youtube.com status %d", resp1.StatusCode)}
-	}
 
-	// 2. Media CDN check: i.ytimg.com + googlevideo TLS/response check
-	req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", nil)
-	req2.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0")
-	resp2, err := client.Do(req2)
+	// 2. Media CDN check: i.ytimg.com
+	resp2, err := doGet("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
 	if err != nil {
 		return &ProbeResult{Success: false, Error: fmt.Sprintf("ytimg: %v", err)}
 	}
-	n, readErr := io.Copy(io.Discard, io.LimitReader(resp2.Body, 64*1024))
+	n, _ := io.Copy(io.Discard, io.LimitReader(resp2.Body, 32*1024))
 	_ = resp2.Body.Close()
-	if readErr != nil || n < 2048 {
-		return &ProbeResult{Success: false, BytesRead: n, Error: fmt.Sprintf("ytimg incomplete (%d bytes)", n)}
+	if n < 1024 {
+		return &ProbeResult{Success: false, BytesRead: n, Error: fmt.Sprintf("ytimg short (%dB)", n)}
 	}
 
-	// 3. googlevideo.com TLS handshake check (catches TSPU googlevideo-only throttling/RST)
-	req3, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://redirector.googlevideo.com/report_mapping", nil)
-	req3.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0")
-	resp3, err := client.Do(req3)
+	// 3. googlevideo.com TLS & HTTP reachability check
+	resp3, err := doGet("https://manifest.googlevideo.com/api/manifest/dash/")
 	if err != nil {
 		return &ProbeResult{Success: false, BytesRead: n, Error: fmt.Sprintf("googlevideo: %v", err)}
 	}
-	n3, _ := io.Copy(io.Discard, io.LimitReader(resp3.Body, 16*1024))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp3.Body, 4*1024))
 	_ = resp3.Body.Close()
 
 	return &ProbeResult{
 		Success:   true,
 		LatencyMs: time.Since(start).Milliseconds(),
-		BytesRead: n + n3,
+		BytesRead: n,
 	}
 }

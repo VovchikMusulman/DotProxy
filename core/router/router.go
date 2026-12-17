@@ -16,6 +16,12 @@ import (
 	xproxy "golang.org/x/net/proxy"
 )
 
+var publicDNSServers = []string{
+	"1.1.1.1:53",
+	"8.8.8.8:53",
+	"77.88.8.8:53",
+}
+
 // Protector is implemented by Android VpnService.protect(fd).
 type Protector interface {
 	Protect(fd int32) bool
@@ -45,6 +51,8 @@ type Router struct {
 	cfg            Config
 	fallbackDialer fallback.Dialer
 	protector      Protector
+	resolver       *net.Resolver
+	dnsIdx         atomic.Uint32
 	logFn          func(string)
 	Stats          Stats
 }
@@ -54,6 +62,17 @@ func New(cfg Config, protector Protector, logFn func(string)) *Router {
 		protector: protector,
 		logFn:     logFn,
 	}
+	r.resolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			idx := int(r.dnsIdx.Add(1)) % len(publicDNSServers)
+			dnsAddr := publicDNSServers[idx]
+			return r.rawProtectedDial(ctx, "udp", dnsAddr)
+		},
+	}
+	// Also fix net.DefaultResolver on Android where /etc/resolv.conf does not exist.
+	net.DefaultResolver = r.resolver
+
 	r.UpdateConfig(cfg)
 	return r
 }
@@ -86,28 +105,53 @@ func (r *Router) log(msg string) {
 	}
 }
 
-// ProtectedDial dials an outbound TCP/UDP connection with Android VpnService.protect().
-func (r *Router) ProtectedDial(ctx context.Context, network, addr string) (net.Conn, error) {
+// rawProtectedDial dials an IP:port socket directly without DNS resolution,
+// applying best-effort VpnService.protect(fd).
+func (r *Router) rawProtectedDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	d := &net.Dialer{
-		Timeout:   10 * time.Second,
+		Timeout:   8 * time.Second,
 		KeepAlive: 30 * time.Second,
 		Control: func(network, address string, c syscall.RawConn) error {
 			if r.protector == nil {
 				return nil
 			}
-			var ctrlErr error
-			err := c.Control(func(fd uintptr) {
-				if !r.protector.Protect(int32(fd)) {
-					ctrlErr = fmt.Errorf("VpnService.protect(%d) failed", fd)
-				}
+			// Best-effort protect: before VpnService.establish() Android returns false,
+			// and DotProxy's own UID is already excluded from TUN via addAllowedApplication.
+			_ = c.Control(func(fd uintptr) {
+				_ = r.protector.Protect(int32(fd))
 			})
-			if err != nil {
-				return err
-			}
-			return ctrlErr
+			return nil
 		},
 	}
 	return d.DialContext(ctx, network, addr)
+}
+
+// ProtectedDial resolves hostnames via our Android-safe DNS resolver (1.1.1.1 / 8.8.8.8 / 77.88.8.8)
+// and dials the socket with VpnService.protect().
+func (r *Router) ProtectedDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return r.rawProtectedDial(ctx, network, addr)
+	}
+	if net.ParseIP(host) != nil {
+		return r.rawProtectedDial(ctx, network, addr)
+	}
+
+	ips, err := r.resolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return nil, fmt.Errorf("dns lookup %s: %w", host, err)
+	}
+
+	var lastErr error
+	for _, ipAddr := range ips {
+		target := net.JoinHostPort(ipAddr.IP.String(), port)
+		conn, dErr := r.rawProtectedDial(ctx, network, target)
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+	}
+	return nil, lastErr
 }
 
 // HandleTCP routes a single intercepted TCP connection from TUN.

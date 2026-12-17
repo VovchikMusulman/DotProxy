@@ -35,6 +35,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -221,6 +223,7 @@ fun ExpertScreen(
         }
 
         // Diagnostics logs
+        val clipboard = LocalClipboardManager.current
         ExpertCard(title = "Журнал работы (${logs.size})") {
             if (logs.isEmpty()) {
                 Text("Пока пусто", style = MaterialTheme.typography.bodyMedium)
@@ -236,11 +239,21 @@ fun ExpertScreen(
                 )
             }
             Spacer(modifier = Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = onClearLogs,
-                border = BorderStroke(1.dp, DotifyColors.BorderHairline)
-            ) {
-                Text("Очистить журнал", color = DotifyColors.TextPrimary)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(logs.joinToString("\n")))
+                    },
+                    border = BorderStroke(1.dp, DotifyColors.BorderHairline)
+                ) {
+                    Text("Скопировать", color = DotifyColors.TextPrimary)
+                }
+                OutlinedButton(
+                    onClick = onClearLogs,
+                    border = BorderStroke(1.dp, DotifyColors.BorderHairline)
+                ) {
+                    Text("Очистить", color = DotifyColors.TextPrimary)
+                }
             }
         }
     }

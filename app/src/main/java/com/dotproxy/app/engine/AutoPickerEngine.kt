@@ -9,8 +9,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import mobile.Mobile
 import mobile.Protector
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
 data class AutoPickResult(
@@ -19,7 +22,15 @@ data class AutoPickResult(
     val youtubeStatus: ServiceStatus,
     val telegramStatus: ServiceStatus,
     val usingTgWorker: Boolean,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val diagnosticNote: String? = null
+)
+
+data class SocksProbeOutcome(
+    val success: Boolean,
+    val latencyMs: Long = 0,
+    val bytesRead: Long = 0,
+    val error: String? = null
 )
 
 /**
@@ -43,7 +54,7 @@ class AutoPickerEngine(
         val url = repository.getSettings().remoteStrategiesUrl
         if (url.isBlank()) return@withContext false
         runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "DotProxy/1.0").build()
+            val req = Request.Builder().url(url).header("User-Agent", "DotProxy/1.0.1").build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use false
                 val body = resp.body?.string() ?: return@use false
@@ -55,14 +66,90 @@ class AutoPickerEngine(
     }
 
     /**
-     * Picks the best working profile for the current network:
-     * 1. Probes Telegram WebSocket (+ CF Worker fallback).
-     * 2. If manual strategy is set in Expert Mode, uses it.
-     * 3. Checks cached strategy for current networkKey first (fast path ~1-2s).
-     * 4. Otherwise iterates curated strategies in isolated :dpiprobe process, testing
-     *    real youtube.com + ytimg + googlevideo connectivity.
-     * 5. If all local DPI strategies fail and fallbackProxyUri is configured, tests fallback proxy.
+     * Probes YouTube + ytimg + googlevideo through a local ByeDPI SOCKS5 port using
+     * Android's native DNS & BoringSSL stack, with 2 attempts per host so ByeDPI `-At,r,s,c`
+     * auto-detection triggers on attempt 1 and applies desync on attempt 2.
      */
+    suspend fun probeYouTubeViaLocalSocks(port: Int): SocksProbeOutcome = withContext(Dispatchers.IO) {
+        val start = System.currentTimeMillis()
+        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+        val probeClient = OkHttpClient.Builder()
+            .proxy(proxy)
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(3500, TimeUnit.MILLISECONDS)
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+            .retryOnConnectionFailure(false)
+            .followRedirects(true)
+            .build()
+
+        fun requestWithWarmup(url: String, minBytes: Long = 0): Result<Long> {
+            var lastErr: Throwable? = null
+            for (attempt in 1..2) {
+                try {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0")
+                        .header("Connection", "close")
+                        .build()
+                    probeClient.newCall(req).execute().use { resp ->
+                        val body = resp.body
+                        var read = 0L
+                        if (body != null) {
+                            val buf = ByteArray(8192)
+                            val stream = body.byteStream()
+                            while (read < 32768L) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                read += n
+                            }
+                        }
+                        if (minBytes > 0 && read < minBytes) {
+                            throw IllegalStateException("short read ${read}B (code=${resp.code})")
+                        }
+                        return Result.success(read)
+                    }
+                } catch (t: Throwable) {
+                    lastErr = t
+                }
+            }
+            return Result.failure(lastErr ?: IllegalStateException("probe failed"))
+        }
+
+        // 1. youtube.com/generate_204
+        val r1 = requestWithWarmup("https://www.youtube.com/generate_204")
+        if (r1.isFailure) {
+            return@withContext SocksProbeOutcome(
+                success = false,
+                error = "youtube.com: ${r1.exceptionOrNull()?.message}"
+            )
+        }
+
+        // 2. i.ytimg.com thumbnail download
+        val r2 = requestWithWarmup("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", minBytes = 1024)
+        if (r2.isFailure) {
+            return@withContext SocksProbeOutcome(
+                success = false,
+                error = "ytimg: ${r2.exceptionOrNull()?.message}"
+            )
+        }
+
+        // 3. googlevideo.com TLS + HTTP response check
+        val r3 = requestWithWarmup("https://manifest.googlevideo.com/api/manifest/dash/")
+        if (r3.isFailure) {
+            return@withContext SocksProbeOutcome(
+                success = false,
+                bytesRead = r2.getOrDefault(0),
+                error = "googlevideo: ${r3.exceptionOrNull()?.message}"
+            )
+        }
+
+        SocksProbeOutcome(
+            success = true,
+            latencyMs = System.currentTimeMillis() - start,
+            bytesRead = r2.getOrDefault(0)
+        )
+    }
+
     suspend fun pickBestProfile(
         networkKey: String,
         forceRescan: Boolean,
@@ -72,7 +159,7 @@ class AutoPickerEngine(
         val settings = repository.getSettings()
         val strategies = repository.getStrategies()
 
-        // 1. Check Telegram WebSocket
+        // 1. Check Telegram WebSocket (direct fronted IP -> CF Worker -> built-in CF Proxy pool)
         onProgress("Проверяем Telegram…")
         val tgProbe = runCatching { Mobile.probeTelegram(settings.tgCfWorkerUrl, protector) }.getOrNull()
         val tgStatus = when {
@@ -83,7 +170,7 @@ class AutoPickerEngine(
         }
         val usingTgWorker = tgProbe?.usedFallback == true
         SettingsRepository.appendLog(
-            "Telegram WS: ok=${tgProbe?.success} worker=$usingTgWorker latency=${tgProbe?.latencyMs}ms ${tgProbe?.error ?: ""}"
+            "Telegram WS: ok=${tgProbe?.success} fallback=$usingTgWorker ${tgProbe?.latencyMs}ms ${tgProbe?.error ?: ""}"
         )
 
         // 2. Manual strategy override from Expert Mode
@@ -91,13 +178,15 @@ class AutoPickerEngine(
             val manual = strategies.firstOrNull { it.id == settings.manualStrategyId }
             if (manual != null) {
                 SettingsRepository.appendLog("Ручной профиль: ${manual.name}")
+                val manualProbe = probeStrategy(manual)
                 return@withContext AutoPickResult(
                     strategy = manual,
                     useFallbackProxy = false,
-                    youtubeStatus = ServiceStatus.OK,
+                    youtubeStatus = if (manualProbe.success) ServiceStatus.OK else ServiceStatus.FAILED,
                     telegramStatus = tgStatus,
                     usingTgWorker = usingTgWorker,
-                    latencyMs = 0
+                    latencyMs = manualProbe.latencyMs,
+                    diagnosticNote = manualProbe.error
                 )
             }
         }
@@ -110,7 +199,7 @@ class AutoPickerEngine(
                     onProgress("Проверяем резервный канал…")
                     val fbRes = Mobile.probeYouTubeThroughFallback(settings.fallbackProxyUri, protector, 6000)
                     if (fbRes.success) {
-                        SettingsRepository.appendLog("Кэш ($networkKey): резервный прокси работает (${fbRes.latencyMs}ms)")
+                        SettingsRepository.appendLog("Кэш ($networkKey): резервный прокси OK (${fbRes.latencyMs}ms)")
                         return@withContext AutoPickResult(
                             strategy = null,
                             useFallbackProxy = true,
@@ -141,13 +230,15 @@ class AutoPickerEngine(
             }
         }
 
-        // 4. Full scan across curated DPI strategies
+        // 4. Full scan across curated ByeByeDPI strategies
         val total = strategies.size
+        var lastProbeErr: String? = null
         for ((index, strategy) in strategies.withIndex()) {
             onProgress("Подбираем профиль (${index + 1}/$total)…")
             val res = probeStrategy(strategy)
+            lastProbeErr = res.error
             SettingsRepository.appendLog(
-                "Тест [${strategy.name}]: ok=${res.success} ${res.latencyMs}ms bytes=${res.bytesRead} ${res.error ?: ""}"
+                "Тест [${strategy.name}]: ok=${res.success} ${res.latencyMs}ms ${res.error ?: ""}"
             )
             if (res.success) {
                 repository.saveNetworkProfile(
@@ -170,7 +261,7 @@ class AutoPickerEngine(
             }
         }
 
-        // 5. All local DPI strategies failed -> try remote catalog refresh once if forced
+        // 5. Refresh remote catalog if forced
         if (forceRescan) {
             refreshRemoteStrategiesIfPossible()
         }
@@ -199,9 +290,9 @@ class AutoPickerEngine(
                     latencyMs = fbRes.latencyMs
                 )
             }
+            lastProbeErr = fbRes.error
         }
 
-        // Fallback to first strategy even if YouTube probe failed (Telegram WS still works!)
         val defaultStrategy = strategies.firstOrNull()
         AutoPickResult(
             strategy = defaultStrategy,
@@ -209,20 +300,18 @@ class AutoPickerEngine(
             youtubeStatus = ServiceStatus.FAILED,
             telegramStatus = tgStatus,
             usingTgWorker = usingTgWorker,
-            latencyMs = 0
+            latencyMs = 0,
+            diagnosticNote = lastProbeErr ?: tgProbe?.error
         )
     }
 
-    private suspend fun probeStrategy(strategy: DpiStrategy): mobile.ProbeResult {
+    private suspend fun probeStrategy(strategy: DpiStrategy): SocksProbeOutcome {
         return try {
             val started = byeDpi.startProbe(strategy.args, ByeDpiProcessService.PROBE_PORT)
             if (!started) {
-                mobile.ProbeResult().apply {
-                    success = false
-                    error = "ByeDPI probe port failed to bind"
-                }
+                SocksProbeOutcome(success = false, error = "ByeDPI не запустился на порту ${ByeDpiProcessService.PROBE_PORT}")
             } else {
-                Mobile.probeYouTubeThroughSocks("127.0.0.1:${ByeDpiProcessService.PROBE_PORT}", 5500)
+                probeYouTubeViaLocalSocks(ByeDpiProcessService.PROBE_PORT)
             }
         } finally {
             byeDpi.stopProbe()

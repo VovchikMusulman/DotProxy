@@ -107,51 +107,57 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun getStrategies(): List<DpiStrategy> {
+        val bundled = loadBundledCatalog()
         val cached = context.dataStore.data.first()[Keys.CACHED_CATALOG_JSON]
         if (!cached.isNullOrBlank()) {
             val catalog = runCatching { json.decodeFromString<StrategyCatalog>(cached) }.getOrNull()
-            if (catalog != null && catalog.strategies.isNotEmpty()) {
+            if (catalog != null && catalog.strategies.isNotEmpty() && catalog.version >= bundled.version) {
                 return catalog.strategies.sortedBy { it.priority }
             }
         }
-        return loadBundledStrategies()
+        return bundled.strategies.sortedBy { it.priority }
     }
 
     suspend fun saveRemoteCatalog(rawJson: String): Boolean {
         val catalog = runCatching { json.decodeFromString<StrategyCatalog>(rawJson) }.getOrNull()
             ?: return false
         if (catalog.strategies.isEmpty()) return false
+        val bundledVersion = loadBundledCatalog().version
+        if (catalog.version < bundledVersion) return false
         context.dataStore.edit { it[Keys.CACHED_CATALOG_JSON] = rawJson }
         return true
     }
 
-    private fun loadBundledStrategies(): List<DpiStrategy> {
+    private fun loadBundledCatalog(): StrategyCatalog {
         return runCatching {
             context.assets.open("strategies.json").bufferedReader().use { it.readText() }.let { raw ->
-                json.decodeFromString<StrategyCatalog>(raw).strategies.sortedBy { it.priority }
+                json.decodeFromString<StrategyCatalog>(raw)
             }
         }.getOrElse {
-            listOf(
-                DpiStrategy(
-                    id = "tlsrec_disorder_oob",
-                    name = "TLS Record + Disorder + OOB",
-                    priority = 1,
-                    dropQuic = true,
-                    args = listOf("-Kt,h", "-s0", "-o1", "-Ar", "-o1", "-At", "-f-1", "-r1+s", "-As", "-s1", "-o1+s", "-s-1", "-An")
-                ),
-                DpiStrategy(
-                    id = "disorder_fake_ttl8",
-                    name = "Disorder + Fake TTL 8",
-                    priority = 2,
-                    dropQuic = true,
-                    args = listOf("-Kt,h", "-d1", "-s1+s", "-f-1", "-t8", "-r1+s", "-Ar", "-o1", "-An")
-                ),
-                DpiStrategy(
-                    id = "simple_split_1",
-                    name = "Simple Split + TLSRec",
-                    priority = 3,
-                    dropQuic = true,
-                    args = listOf("-Kt,h", "-s1", "-r1+s", "-An")
+            StrategyCatalog(
+                version = 2,
+                strategies = listOf(
+                    DpiStrategy(
+                        id = "oob_tlsrec_split",
+                        name = "OOB + TLSRec + Split",
+                        priority = 1,
+                        dropQuic = true,
+                        args = listOf("-o1", "-r1+s", "-s1+s", "-d3+s", "-a1")
+                    ),
+                    DpiStrategy(
+                        id = "disorder_fake_ttl8",
+                        name = "Disorder + TLSRec + Fake TTL 8",
+                        priority = 2,
+                        dropQuic = true,
+                        args = listOf("-d1", "-s1+s", "-r1+s", "-f-1", "-t8", "-a1")
+                    ),
+                    DpiStrategy(
+                        id = "disorder_multi_tlsrec",
+                        name = "Multi-Disorder + TLSRec",
+                        priority = 3,
+                        dropQuic = true,
+                        args = listOf("-d1", "-d3:5:3+s", "-r1+s", "-a1")
+                    )
                 )
             )
         }

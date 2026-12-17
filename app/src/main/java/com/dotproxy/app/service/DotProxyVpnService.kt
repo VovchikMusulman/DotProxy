@@ -50,7 +50,11 @@ class DotProxyVpnService : VpnService() {
     private var currentNetworkKey: String = ""
 
     private val protector = object : Protector {
-        override fun protect(fd: Int): Boolean = this@DotProxyVpnService.protect(fd)
+        override fun protect(fd: Int): Boolean {
+            // Before establish(), Android VpnService.protect() returns false; no TUN exists yet so sockets are already direct.
+            if (vpnInterface == null) return true
+            return this@DotProxyVpnService.protect(fd)
+        }
     }
 
     private val goLogger = object : EventListener {
@@ -229,7 +233,7 @@ class DotProxyVpnService : VpnService() {
                     activeNetworkKey = currentNetworkKey,
                     usingFallbackProxy = pick.useFallbackProxy,
                     usingTgWorker = pick.usingTgWorker,
-                    lastError = null
+                    lastError = pick.diagnosticNote
                 )
             }
             updateNotification("$statusLabel • $strategyTitle")
@@ -309,7 +313,7 @@ class DotProxyVpnService : VpnService() {
                 val ytOk = if (runtime.usingFallbackProxy && settings.fallbackProxyUri.isNotBlank()) {
                     Mobile.probeYouTubeThroughFallback(settings.fallbackProxyUri, protector, 5000).success
                 } else {
-                    Mobile.probeYouTubeThroughSocks("127.0.0.1:${ByeDpiProcessService.DEFAULT_PORT}", 5000).success
+                    autoPicker.probeYouTubeViaLocalSocks(ByeDpiProcessService.DEFAULT_PORT).success
                 }
 
                 if (ytOk) {
