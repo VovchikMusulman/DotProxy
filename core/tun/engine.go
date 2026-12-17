@@ -92,24 +92,25 @@ func Start(tunFD int, mtu int, r *router.Router) (*Engine, error) {
 		req.Complete(false)
 
 		conn := gonet.NewTCPConn(&wq, epTCP)
-		dstIP := net.IP(id.LocalAddress.AsSlice())
-		dstPort := id.LocalPort
+		dstIP := net.IP(id.Local.Addr().AsSlice())
+		dstPort := id.Local.Port()
 		go r.HandleTCP(ctx, conn, dstIP, dstPort)
 	})
 	stk.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
 	// UDP Forwarder
-	udpFwd := udp.NewForwarder(stk, func(req *udp.ForwarderRequest) {
+	udpFwd := udp.NewForwarder(stk, func(req *udp.ForwarderRequest) bool {
 		id := req.ID()
 		var wq waiter.Queue
 		epUDP, tcpipErr := req.CreateEndpoint(&wq)
 		if tcpipErr != nil {
-			return
+			return false
 		}
 		conn := gonet.NewUDPConn(&wq, epUDP)
-		dstIP := net.IP(id.LocalAddress.AsSlice())
-		dstPort := id.LocalPort
+		dstIP := net.IP(id.Local.Addr().AsSlice())
+		dstPort := id.Local.Port()
 		go r.HandleUDP(ctx, conn, dstIP, dstPort)
+		return true
 	})
 	stk.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
 
