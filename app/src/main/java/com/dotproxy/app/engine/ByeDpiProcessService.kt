@@ -34,12 +34,21 @@ open class ByeDpiProcessService : Service() {
             return START_NOT_STICKY
         }
 
+        val protectSockFile = java.io.File(filesDir, "protect.sock")
+
         val fullArgs = buildList {
             add("ciadpi")
             add("-i")
             add("127.0.0.1")
             add("-p")
             add(port.toString())
+            add("-X")          // Disable IPv6 AAAA resolution in ByeDPI on IPv4 networks
+            add("-I")
+            add("0.0.0.0")     // Force pure AF_INET outbound sockets instead of AF_INET6 [::]
+            if (protectSockFile.exists()) {
+                add("-P")
+                add(protectSockFile.absolutePath)
+            }
             addAll(strategyArgs)
         }.toTypedArray()
 

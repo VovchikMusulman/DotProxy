@@ -10,8 +10,11 @@ import kotlinx.coroutines.withContext
 import mobile.Mobile
 import mobile.Protector
 import okhttp3.ConnectionPool
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
@@ -73,10 +76,18 @@ class AutoPickerEngine(
     suspend fun probeYouTubeViaLocalSocks(port: Int): SocksProbeOutcome = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+        val ipv4OnlyDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val all = Dns.SYSTEM.lookup(hostname)
+                val v4 = all.filterIsInstance<Inet4Address>()
+                return v4.ifEmpty { all }
+            }
+        }
         val probeClient = OkHttpClient.Builder()
             .proxy(proxy)
-            .connectTimeout(3500, TimeUnit.MILLISECONDS)
-            .readTimeout(3500, TimeUnit.MILLISECONDS)
+            .dns(ipv4OnlyDns)
+            .connectTimeout(4500, TimeUnit.MILLISECONDS)
+            .readTimeout(4500, TimeUnit.MILLISECONDS)
             .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
             .retryOnConnectionFailure(false)
             .followRedirects(true)

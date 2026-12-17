@@ -69,6 +69,9 @@ class DotProxyVpnService : VpnService() {
         byeDpi = ByeDpiController(this)
         autoPicker = AutoPickerEngine(this, repository, byeDpi)
         ensureNotificationChannel()
+        val protectPath = java.io.File(filesDir, "protect.sock").absolutePath
+        runCatching { Mobile.startProtectServer(protectPath, protector) }
+            .onFailure { SettingsRepository.appendLog("ProtectServer error: ${it.message}") }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -93,6 +96,10 @@ class DotProxyVpnService : VpnService() {
     private fun launchConnectionFlow(forceRescan: Boolean) {
         startJob?.cancel()
         startJob = scope.launch {
+            val protectFile = java.io.File(filesDir, "protect.sock")
+            if (!protectFile.exists()) {
+                runCatching { Mobile.startProtectServer(protectFile.absolutePath, protector) }
+            }
             repository.setLastEnabled(true)
 
             if (!NetworkIdentifier.isOnline(this@DotProxyVpnService)) {
@@ -243,13 +250,12 @@ class DotProxyVpnService : VpnService() {
     }
 
     private fun buildTunInterface(allowedPackages: Set<String>): ParcelFileDescriptor? {
+        // Pure IPv4 TUN so Android apps do not send unreachable IPv6 AAAA traffic on IPv4 ISPs.
         val builder = Builder()
             .setSession("DotProxy")
             .setMtu(1500)
             .addAddress("10.10.0.2", 30)
-            .addAddress("fd00:10:10::2", 126)
             .addRoute("0.0.0.0", 0)
-            .addRoute("::", 0)
             .addDnsServer("1.1.1.1")
             .addDnsServer("8.8.8.8")
 
@@ -340,6 +346,7 @@ class DotProxyVpnService : VpnService() {
         scope.launch {
             repository.setLastEnabled(false)
             runCatching { Mobile.stop() }
+            runCatching { Mobile.stopProtectServer() }
             runCatching { byeDpi.stopMain() }
             runCatching { byeDpi.stopProbe() }
             runCatching { vpnInterface?.close() }
@@ -377,6 +384,7 @@ class DotProxyVpnService : VpnService() {
     override fun onDestroy() {
         unregisterNetworkWatcher()
         runCatching { Mobile.stop() }
+        runCatching { Mobile.stopProtectServer() }
         runCatching { vpnInterface?.close() }
         scope.cancel()
         super.onDestroy()

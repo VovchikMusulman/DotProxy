@@ -40,10 +40,37 @@ type ProbeResult struct {
 }
 
 var (
-	mu        sync.Mutex
-	engine    *tun.Engine
-	curRouter *router.Router
+	mu         sync.Mutex
+	engine     *tun.Engine
+	curRouter  *router.Router
+	protectSrv *router.ProtectServer
 )
+
+// StartProtectServer starts the Unix domain socket server for ByeDPI `--protect-path` (-P).
+func StartProtectServer(sockPath string, protector Protector) error {
+	mu.Lock()
+	defer mu.Unlock()
+	if protectSrv != nil {
+		protectSrv.Close()
+		protectSrv = nil
+	}
+	srv, err := router.StartProtectServer(sockPath, protector)
+	if err != nil {
+		return err
+	}
+	protectSrv = srv
+	return nil
+}
+
+// StopProtectServer stops the Unix domain socket protector server.
+func StopProtectServer() {
+	mu.Lock()
+	defer mu.Unlock()
+	if protectSrv != nil {
+		protectSrv.Close()
+		protectSrv = nil
+	}
+}
 
 // Start launches the gVisor TUN stack + router + embedded tg-ws-proxy.
 func Start(
