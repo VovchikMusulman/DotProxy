@@ -1,0 +1,25 @@
+# Gradle & Android
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.cxx/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Go Core build outputs
+core/build/
+app/libs/core.aar
+app/libs/core-sources.jar
+
+# Native submodule / fetched sources
+app/src/main/cpp/byedpi/
+
+# OS
+.DS_Store
+Thumbs.db

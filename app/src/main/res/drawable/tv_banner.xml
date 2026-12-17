@@ -1,0 +1,13 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Android TV Leanback Banner (320x180) -->
+    <path android:fillColor="#000000" android:pathData="M0,0h320v180h-320z" />
+    <path android:fillColor="#18181B" android:pathData="M16,16h288v148h-288z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M116,58h28v28h-28z" />
+    <path android:fillColor="#22C55E" android:pathData="M154,58h28v28h-28z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M116,96h28v28h-28z" />
+    <path android:fillColor="#66FFFFFF" android:pathData="M154,96h28v28h-28z" />
+</vector>

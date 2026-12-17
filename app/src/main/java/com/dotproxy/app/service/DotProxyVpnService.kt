@@ -1,0 +1,450 @@
+package com.dotproxy.app.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import androidx.core.app.NotificationCompat
+import com.dotproxy.app.DotProxyApp
+import com.dotproxy.app.R
+import com.dotproxy.app.data.ConnectionState
+import com.dotproxy.app.data.ServiceStatus
+import com.dotproxy.app.data.SettingsRepository
+import com.dotproxy.app.engine.AutoPickerEngine
+import com.dotproxy.app.engine.ByeDpiController
+import com.dotproxy.app.engine.ByeDpiProcessService
+import com.dotproxy.app.engine.NetworkIdentifier
+import com.dotproxy.app.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import mobile.EventListener
+import mobile.Mobile
+import mobile.Protector
+
+class DotProxyVpnService : VpnService() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private lateinit var repository: SettingsRepository
+    private lateinit var byeDpi: ByeDpiController
+    private lateinit var autoPicker: AutoPickerEngine
+
+    private var vpnInterface: ParcelFileDescriptor? = null
+    private var startJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var currentNetworkKey: String = ""
+
+    private val protector = object : Protector {
+        override fun protect(fd: Int): Boolean = this@DotProxyVpnService.protect(fd)
+    }
+
+    private val goLogger = object : EventListener {
+        override fun onLog(message: String) {
+            SettingsRepository.appendLog(message)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        repository = (application as DotProxyApp).repository
+        byeDpi = ByeDpiController(this)
+        autoPicker = AutoPickerEngine(this, repository, byeDpi)
+        ensureNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopVpnSession()
+                return START_NOT_STICKY
+            }
+            ACTION_REPAIR -> {
+                startForeground(NOTIFICATION_ID, buildNotification("Подбираем рабочий профиль…"))
+                launchConnectionFlow(forceRescan = true)
+                return START_STICKY
+            }
+            else -> {
+                startForeground(NOTIFICATION_ID, buildNotification("Подключение…"))
+                launchConnectionFlow(forceRescan = false)
+                return START_STICKY
+            }
+        }
+    }
+
+    private fun launchConnectionFlow(forceRescan: Boolean) {
+        startJob?.cancel()
+        startJob = scope.launch {
+            repository.setLastEnabled(true)
+
+            if (!NetworkIdentifier.isOnline(this@DotProxyVpnService)) {
+                SettingsRepository.updateRuntime {
+                    it.copy(
+                        state = ConnectionState.ERROR,
+                        statusText = "Нет интернета",
+                        youtubeStatus = ServiceStatus.FAILED,
+                        telegramStatus = ServiceStatus.FAILED,
+                        lastError = "Отсутствует подключение к сети"
+                    )
+                }
+                updateNotification("Нет интернета")
+                registerNetworkWatcher()
+                return@launch
+            }
+
+            currentNetworkKey = NetworkIdentifier.getCurrentNetworkKey(this@DotProxyVpnService)
+            SettingsRepository.updateRuntime {
+                it.copy(
+                    state = ConnectionState.PROBING,
+                    statusText = if (forceRescan) "Ищем новый профиль…" else "Подбираем настройки…",
+                    youtubeStatus = ServiceStatus.CHECKING,
+                    telegramStatus = ServiceStatus.CHECKING,
+                    activeNetworkKey = currentNetworkKey,
+                    lastError = null
+                )
+            }
+            updateNotification("Подбираем настройки…")
+
+            // Quietly refresh strategies.json in background
+            launch { autoPicker.refreshRemoteStrategiesIfPossible() }
+
+            val pick = autoPicker.pickBestProfile(
+                networkKey = currentNetworkKey,
+                forceRescan = forceRescan,
+                protector = protector
+            ) { progressText ->
+                SettingsRepository.updateRuntime { it.copy(statusText = progressText) }
+                updateNotification(progressText)
+            }
+
+            val settings = repository.getSettings()
+            var socksAddr = ""
+            var dropQuic = true
+
+            if (!pick.useFallbackProxy && pick.strategy != null) {
+                SettingsRepository.updateRuntime {
+                    it.copy(state = ConnectionState.CONNECTING, statusText = "Запускаем защиту…")
+                }
+                val dpiReady = byeDpi.startMain(pick.strategy.args, ByeDpiProcessService.DEFAULT_PORT)
+                if (dpiReady) {
+                    socksAddr = "127.0.0.1:${ByeDpiProcessService.DEFAULT_PORT}"
+                }
+                dropQuic = pick.strategy.dropQuic
+            } else {
+                byeDpi.stopMain()
+            }
+
+            // Establish or update TUN interface
+            if (vpnInterface == null) {
+                vpnInterface = buildTunInterface(settings.allowedPackages)
+                val fd = vpnInterface?.fd
+                if (fd == null || fd < 0) {
+                    SettingsRepository.updateRuntime {
+                        it.copy(
+                            state = ConnectionState.ERROR,
+                            statusText = "Ошибка запуска VPN",
+                            lastError = "Не удалось открыть TUN-интерфейс"
+                        )
+                    }
+                    stopSelf()
+                    return@launch
+                }
+
+                try {
+                    Mobile.start(
+                        fd,
+                        1500,
+                        socksAddr,
+                        dropQuic,
+                        settings.tgCfWorkerUrl,
+                        settings.fallbackProxyUri,
+                        pick.useFallbackProxy,
+                        protector,
+                        goLogger
+                    )
+                } catch (e: Exception) {
+                    SettingsRepository.appendLog("Go core start error: ${e.message}")
+                    SettingsRepository.updateRuntime {
+                        it.copy(
+                            state = ConnectionState.ERROR,
+                            statusText = "Ошибка ядра",
+                            lastError = e.message
+                        )
+                    }
+                    stopVpnSession()
+                    return@launch
+                }
+            } else {
+                Mobile.updateConfig(
+                    socksAddr,
+                    dropQuic,
+                    settings.tgCfWorkerUrl,
+                    settings.fallbackProxyUri,
+                    pick.useFallbackProxy
+                )
+            }
+
+            val bothOk = pick.youtubeStatus in setOf(ServiceStatus.OK, ServiceStatus.FALLBACK) &&
+                pick.telegramStatus in setOf(ServiceStatus.OK, ServiceStatus.FALLBACK)
+            val statusLabel = when {
+                bothOk -> "Всё работает"
+                pick.telegramStatus != ServiceStatus.FAILED && pick.youtubeStatus == ServiceStatus.FAILED ->
+                    "Telegram работает, YouTube ограничен"
+                pick.youtubeStatus != ServiceStatus.FAILED ->
+                    "YouTube работает"
+                else -> "Подключено (ограниченный доступ)"
+            }
+
+            val strategyTitle = if (pick.useFallbackProxy) {
+                "Резервный прокси"
+            } else {
+                pick.strategy?.name ?: "Базовый"
+            }
+
+            SettingsRepository.updateRuntime {
+                it.copy(
+                    state = if (bothOk || pick.youtubeStatus != ServiceStatus.FAILED || pick.telegramStatus != ServiceStatus.FAILED) {
+                        ConnectionState.CONNECTED
+                    } else {
+                        ConnectionState.ERROR
+                    },
+                    statusText = statusLabel,
+                    youtubeStatus = pick.youtubeStatus,
+                    telegramStatus = pick.telegramStatus,
+                    activeStrategyName = strategyTitle,
+                    activeNetworkKey = currentNetworkKey,
+                    usingFallbackProxy = pick.useFallbackProxy,
+                    usingTgWorker = pick.usingTgWorker,
+                    lastError = null
+                )
+            }
+            updateNotification("$statusLabel • $strategyTitle")
+            registerNetworkWatcher()
+            startWatchdog()
+        }
+    }
+
+    private fun buildTunInterface(allowedPackages: Set<String>): ParcelFileDescriptor? {
+        val builder = Builder()
+            .setSession("DotProxy")
+            .setMtu(1500)
+            .addAddress("10.10.0.2", 30)
+            .addAddress("fd00:10:10::2", 126)
+            .addRoute("0.0.0.0", 0)
+            .addRoute("::", 0)
+            .addDnsServer("1.1.1.1")
+            .addDnsServer("8.8.8.8")
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+
+        // Smart split-tunneling: intercept only installed target apps (YouTube, SmartTube, Telegram, browsers)
+        // Banks, Gosuslugi, and all other apps bypass VPN completely!
+        var addedAny = false
+        for (pkg in allowedPackages) {
+            if (pkg == packageName) continue
+            runCatching {
+                builder.addAllowedApplication(pkg)
+                addedAny = true
+            }
+        }
+        if (!addedAny) {
+            runCatching { builder.addDisallowedApplication(packageName) }
+        }
+
+        return builder.establish()
+    }
+
+    private fun registerNetworkWatcher() {
+        if (networkCallback != null) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                scope.launch {
+                    delay(1200)
+                    val newKey = NetworkIdentifier.getCurrentNetworkKey(this@DotProxyVpnService)
+                    if (newKey != currentNetworkKey && newKey != "offline") {
+                        SettingsRepository.appendLog("Смена сети: $currentNetworkKey -> $newKey")
+                        launchConnectionFlow(forceRescan = false)
+                    }
+                }
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun startWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            var consecutiveFailures = 0
+            while (isActive) {
+                delay(90_000) // Check every 90 seconds quietly
+                if (!NetworkIdentifier.isOnline(this@DotProxyVpnService)) continue
+                val runtime = SettingsRepository.runtime.value
+                if (runtime.state != ConnectionState.CONNECTED) continue
+
+                val settings = repository.getSettings()
+                val ytOk = if (runtime.usingFallbackProxy && settings.fallbackProxyUri.isNotBlank()) {
+                    Mobile.probeYouTubeThroughFallback(settings.fallbackProxyUri, protector, 5000).success
+                } else {
+                    Mobile.probeYouTubeThroughSocks("127.0.0.1:${ByeDpiProcessService.DEFAULT_PORT}", 5000).success
+                }
+
+                if (ytOk) {
+                    consecutiveFailures = 0
+                } else {
+                    consecutiveFailures++
+                    SettingsRepository.appendLog("Watchdog: YouTube check failed ($consecutiveFailures/2)")
+                    if (consecutiveFailures >= 2) {
+                        consecutiveFailures = 0
+                        SettingsRepository.appendLog("Watchdog: запускаем автовосстановление профиля")
+                        launchConnectionFlow(forceRescan = true)
+                        return@launch
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopVpnSession() {
+        startJob?.cancel()
+        watchdogJob?.cancel()
+        unregisterNetworkWatcher()
+
+        scope.launch {
+            repository.setLastEnabled(false)
+            runCatching { Mobile.stop() }
+            runCatching { byeDpi.stopMain() }
+            runCatching { byeDpi.stopProbe() }
+            runCatching { vpnInterface?.close() }
+            vpnInterface = null
+
+            SettingsRepository.updateRuntime {
+                it.copy(
+                    state = ConnectionState.DISCONNECTED,
+                    statusText = "Отключено",
+                    youtubeStatus = ServiceStatus.UNKNOWN,
+                    telegramStatus = ServiceStatus.UNKNOWN,
+                    activeStrategyName = "",
+                    usingFallbackProxy = false,
+                    usingTgWorker = false,
+                    lastError = null
+                )
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun unregisterNetworkWatcher() {
+        val cb = networkCallback ?: return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        runCatching { cm?.unregisterNetworkCallback(cb) }
+        networkCallback = null
+    }
+
+    override fun onRevoke() {
+        stopVpnSession()
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        unregisterNetworkWatcher()
+        runCatching { Mobile.stop() }
+        runCatching { vpnInterface?.close() }
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "DotProxy защита",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Статус локальной работы YouTube и Telegram"
+                setShowBadge(false)
+            }
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 1, Intent(this, DotProxyVpnService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_dotproxy_tile)
+            .setContentTitle("DotProxy")
+            .setContentText(text)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(0, "Выключить", stopIntent)
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm?.notify(NOTIFICATION_ID, buildNotification(text))
+    }
+
+    companion object {
+        const val ACTION_START = "com.dotproxy.app.VPN_START"
+        const val ACTION_STOP = "com.dotproxy.app.VPN_STOP"
+        const val ACTION_REPAIR = "com.dotproxy.app.VPN_REPAIR"
+        private const val CHANNEL_ID = "dotproxy_vpn"
+        private const val NOTIFICATION_ID = 101
+
+        fun start(context: Context) {
+            val intent = Intent(context, DotProxyVpnService::class.java).setAction(ACTION_START)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, DotProxyVpnService::class.java).setAction(ACTION_STOP)
+            context.startService(intent)
+        }
+
+        fun repair(context: Context) {
+            val intent = Intent(context, DotProxyVpnService::class.java).setAction(ACTION_REPAIR)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+    }
+}

@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-17",
+  "description": "Curated ByeDPI strategies for YouTube & googlevideo on Android without root",
+  "strategies": [
+    {
+      "id": "tlsrec_disorder_oob",
+      "name": "TLS Record + Disorder + OOB",
+      "priority": 1,
+      "drop_quic": true,
+      "args": ["-Kt,h", "-s0", "-o1", "-Ar", "-o1", "-At", "-f-1", "-r1+s", "-As", "-s1", "-o1+s", "-s-1", "-An"]
+    },
+    {
+      "id": "disorder_fake_ttl8",
+      "name": "Disorder + Fake TTL 8",
+      "priority": 2,
+      "drop_quic": true,
+      "args": ["-Kt,h", "-d1", "-s1+s", "-f-1", "-t8", "-r1+s", "-Ar", "-o1", "-An"]
+    },
+    {
+      "id": "oob_sni_split",
+      "name": "OOB + SNI Split",
+      "priority": 3,
+      "drop_quic": true,
+      "args": ["-Kt,h", "-o1", "-o25+s", "-T3", "-At", "-f-1", "-r1+s", "-As", "-s1", "-An"]
+    },
+    {
+      "id": "tlsrec_1_3_split",
+      "name": "TLS Record Split (1+3)",
+      "priority": 4,
+      "drop_quic": true,
+      "args": ["-Kt,h", "-r1+s", "-s1", "-s3+s", "-d1", "-An"]
+    },
+    {
+      "id": "fake_mod_http_tls",
+      "name": "Fake + Mod + Disorder",
+      "priority": 5,
+      "drop_quic": true,
+      "args": ["-Kt,h", "-s0", "-d1", "-s1+s", "-f-1", "-S", "-t6", "-An"]
+    },
+    {
+      "id": "multi_split_host",
+      "name": "Multi-Split Host + OOB",
+      "priority": 6,
+      "drop_quic": true,
+      "args": ["-Kt,h", "-s1", "-s2+s", "-s5+s", "-o1+s", "-r1+s", "-An"]
+    },
+    {
+      "id": "disorder_ttl5_oob",
+      "name": "Disorder TTL 5 + OOB",
+      "priority": 7,
+      "drop_quic": true,
+      "args": ["-Kt,h", "-d1", "-t5", "-o1", "-s1+s", "-An"]
+    },
+    {
+      "id": "simple_split_1",
+      "name": "Simple Split + TLSRec",
+      "priority": 8,
+      "drop_quic": true,
+      "args": ["-Kt,h", "-s1", "-r1+s", "-An"]
+    },
+    {
+      "id": "udp_fake_plus_tls",
+      "name": "QUIC Fake + TLS Disorder",
+      "priority": 9,
+      "drop_quic": false,
+      "args": ["-Ku", "-a1", "-An", "-Kt,h", "-d1", "-s1+s", "-r1+s", "-An"]
+    }
+  ]
+}
