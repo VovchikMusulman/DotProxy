@@ -63,7 +63,7 @@ func newMemNetTun(localIPv4 netip.Addr, mtu int) (*memNetTun, error) {
 
 	protoAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFromSlice(localIPv4.AsSlice()).WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(localIPv4, 32),
 	}
 	if tcpipErr := stk.AddProtocolAddress(warpNIC, protoAddr, stack.AddressProperties{}); tcpipErr != nil {
 		return nil, fmt.Errorf("warp AddProtocolAddress: %v", tcpipErr)
