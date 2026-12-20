@@ -14,6 +14,7 @@ import (
 	"dotproxy/core/fallback"
 	"dotproxy/core/meta"
 	"dotproxy/core/tgws"
+	"dotproxy/core/warp"
 
 	xproxy "golang.org/x/net/proxy"
 )
@@ -31,18 +32,22 @@ type Protector interface {
 
 // Config holds live routing parameters that can be hot-swapped without restarting TUN.
 type Config struct {
-	ByeDpiSocksAddr string // e.g. "127.0.0.1:10808"
-	DropQUIC        bool   // Drop UDP/443 so YouTube/Instagram/WhatsApp fall back to TCP/TLS
-	TgCFWorkerURL   string // Optional Cloudflare Worker wss:// URL for Telegram
-	FallbackURI     string // Optional SOCKS5/HTTP(S)/VLESS-WS fallback URI
-	UseFallback     bool   // Route all non-Telegram TCP via FallbackURI
-	MetaUseFallback bool   // Route Meta (Instagram/WhatsApp) subnets via FallbackURI when IP-blocked
+	ByeDpiSocksAddr string       // e.g. "127.0.0.1:10808"
+	DropQUIC        bool         // Drop UDP/443 so YouTube/Instagram/WhatsApp fall back to TCP/TLS
+	TgCFWorkerURL   string       // Optional Cloudflare Worker wss:// URL for Telegram
+	FallbackURI     string       // Optional SOCKS5/HTTP(S)/VLESS-WS fallback URI
+	UseFallback     bool         // Route all non-Telegram TCP via FallbackURI
+	MetaUseFallback bool         // Route Meta (Instagram/WhatsApp) subnets via FallbackURI when IP-blocked
+	WarpTunnel      *warp.Tunnel // Optional active embedded Cloudflare WARP + AmneziaWG tunnel
+	UseWarp         bool         // Route all non-Telegram TCP via WarpTunnel
+	MetaUseWarp     bool         // Route Meta (Instagram/WhatsApp) subnets via WarpTunnel when IP-blocked
 }
 
 // Stats tracks live counters for diagnostics and UI.
 type Stats struct {
 	TgConnections       atomic.Int64
 	DpiConnections      atomic.Int64
+	WarpConnections     atomic.Int64
 	FallbackConnections atomic.Int64
 	QuicDropped         atomic.Int64
 	ActiveConnections   atomic.Int64
@@ -181,9 +186,10 @@ func (r *Router) HandleTCP(ctx context.Context, client net.Conn, dstIP net.IP, d
 
 	defer client.Close()
 	target := net.JoinHostPort(dstIP.String(), fmt.Sprintf("%d", dstPort))
+	isMeta := meta.IsMetaIP(dstIP)
 
-	// 2. Fallback proxy mode (either global fallback, or selective Meta IP-ban fallback)
-	shouldUseFallback := cfg.UseFallback || (cfg.MetaUseFallback && meta.IsMetaIP(dstIP))
+	// 2. Manual external fallback proxy mode (either global fallback, or selective Meta IP-ban fallback)
+	shouldUseFallback := cfg.UseFallback || (cfg.MetaUseFallback && isMeta)
 	if shouldUseFallback && fb != nil {
 		r.Stats.FallbackConnections.Add(1)
 		remote, err := fb.DialContext(ctx, "tcp", target)
@@ -193,6 +199,18 @@ func (r *Router) HandleTCP(ctx context.Context, client net.Conn, dstIP net.IP, d
 		}
 		pipeBiDirectional(client, remote)
 		return
+	}
+
+	// 3. Embedded free Cloudflare WARP + AmneziaWG tunnel (for IP-blocked Instagram/Meta or YouTube fallback)
+	shouldUseWarp := cfg.UseWarp || (cfg.MetaUseWarp && isMeta)
+	if shouldUseWarp && cfg.WarpTunnel != nil {
+		r.Stats.WarpConnections.Add(1)
+		remote, err := cfg.WarpTunnel.DialContext(ctx, "tcp", target)
+		if err == nil {
+			pipeBiDirectional(client, remote)
+			return
+		}
+		r.log(fmt.Sprintf("warp dial %s failed (%v), local fallback", target, err))
 	}
 
 	// 3. Local ByeDPI SOCKS5 engine (runs in :dpi process; local loopback needs no protect)

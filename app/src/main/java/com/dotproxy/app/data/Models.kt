@@ -43,10 +43,21 @@ data class StrategyCatalog(
 )
 
 @Serializable
+data class WarpCredentials(
+    val privateKey: String,
+    val peerPublicKey: String,
+    val clientId: String,
+    val localAddressV4: String = "172.16.0.2",
+    val preferredEndpoint: String = ""
+)
+
+@Serializable
 data class NetworkProfileRecord(
     val strategyId: String,
     val useFallback: Boolean = false,
     val metaUseFallback: Boolean = false,
+    val useWarp: Boolean = false,
+    val metaUseWarp: Boolean = false,
     val latencyMs: Long = 0,
     val verifiedAtEpochMs: Long = 0
 )
@@ -118,6 +129,8 @@ data class RuntimeSnapshot(
     val activeNetworkKey: String = "",
     val usingFallbackProxy: Boolean = false,
     val metaUsingFallback: Boolean = false,
+    val usingWarp: Boolean = false,
+    val metaUsingWarp: Boolean = false,
     val usingTgWorker: Boolean = false,
     val lastError: String? = null
 )

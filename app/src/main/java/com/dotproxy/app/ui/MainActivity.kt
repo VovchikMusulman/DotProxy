@@ -88,7 +88,8 @@ class MainActivity : ComponentActivity() {
                         onClearCache = {
                             scope.launch {
                                 repository.clearNetworkCache()
-                                SettingsRepository.appendLog("Кэш профилей по сетям очищен")
+                                repository.clearWarpCredentials()
+                                SettingsRepository.appendLog("Кэш сетей и ключ WARP сброшены")
                             }
                         },
                         onClearLogs = { SettingsRepository.clearLogs() },

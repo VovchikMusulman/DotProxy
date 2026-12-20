@@ -38,6 +38,7 @@ class SettingsRepository(private val context: Context) {
         val MANUAL_STRATEGY_ID = stringPreferencesKey("manual_strategy_id")
         val NETWORK_CACHE_JSON = stringPreferencesKey("network_cache_json")
         val CACHED_CATALOG_JSON = stringPreferencesKey("cached_catalog_json")
+        val WARP_CREDENTIALS_JSON = stringPreferencesKey("warp_credentials_json")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -104,6 +105,21 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun clearNetworkCache() {
         context.dataStore.edit { it.remove(Keys.NETWORK_CACHE_JSON) }
+    }
+
+    suspend fun getWarpCredentials(): WarpCredentials? {
+        val raw = context.dataStore.data.first()[Keys.WARP_CREDENTIALS_JSON] ?: return null
+        return runCatching { json.decodeFromString<WarpCredentials>(raw) }.getOrNull()
+    }
+
+    suspend fun saveWarpCredentials(creds: WarpCredentials) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.WARP_CREDENTIALS_JSON] = json.encodeToString(creds)
+        }
+    }
+
+    suspend fun clearWarpCredentials() {
+        context.dataStore.edit { it.remove(Keys.WARP_CREDENTIALS_JSON) }
     }
 
     suspend fun getStrategies(): List<DpiStrategy> {

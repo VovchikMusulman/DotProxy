@@ -148,7 +148,7 @@ class DotProxyVpnService : VpnService() {
             var socksAddr = ""
             var dropQuic = true
 
-            if (!pick.useFallbackProxy && pick.strategy != null) {
+            if (!pick.useFallbackProxy && !pick.useWarp && pick.strategy != null) {
                 SettingsRepository.updateRuntime {
                     it.copy(state = ConnectionState.CONNECTING, statusText = "Запускаем защиту…")
                 }
@@ -187,6 +187,8 @@ class DotProxyVpnService : VpnService() {
                         settings.fallbackProxyUri,
                         pick.useFallbackProxy,
                         pick.metaUseFallback,
+                        pick.useWarp,
+                        pick.metaUseWarp,
                         protector,
                         goLogger
                     )
@@ -209,7 +211,9 @@ class DotProxyVpnService : VpnService() {
                     settings.tgCfWorkerUrl,
                     settings.fallbackProxyUri,
                     pick.useFallbackProxy,
-                    pick.metaUseFallback
+                    pick.metaUseFallback,
+                    pick.useWarp,
+                    pick.metaUseWarp
                 )
             }
 
@@ -229,10 +233,11 @@ class DotProxyVpnService : VpnService() {
                 else -> "Подключено (ограниченный доступ)"
             }
 
-            val strategyTitle = if (pick.useFallbackProxy) {
-                "Резервный прокси"
-            } else {
-                pick.strategy?.name ?: "Базовый"
+            val strategyTitle = when {
+                pick.useFallbackProxy -> "Резервный прокси"
+                pick.useWarp -> "Cloudflare WARP+AWG"
+                pick.metaUseWarp -> "${pick.strategy?.name ?: "Базовый"} + WARP (IG)"
+                else -> pick.strategy?.name ?: "Базовый"
             }
 
             SettingsRepository.updateRuntime {
@@ -251,6 +256,8 @@ class DotProxyVpnService : VpnService() {
                     activeNetworkKey = currentNetworkKey,
                     usingFallbackProxy = pick.useFallbackProxy,
                     metaUsingFallback = pick.metaUseFallback,
+                    usingWarp = pick.useWarp,
+                    metaUsingWarp = pick.metaUseWarp,
                     usingTgWorker = pick.usingTgWorker,
                     lastError = pick.diagnosticNote
                 )
@@ -328,10 +335,13 @@ class DotProxyVpnService : VpnService() {
                 if (runtime.state != ConnectionState.CONNECTED) continue
 
                 val settings = repository.getSettings()
-                val ytOk = if (runtime.usingFallbackProxy && settings.fallbackProxyUri.isNotBlank()) {
-                    Mobile.probeYouTubeThroughFallback(settings.fallbackProxyUri, protector, 5000).success
-                } else {
-                    autoPicker.probeYouTubeViaLocalSocks(ByeDpiProcessService.DEFAULT_PORT).success
+                val ytOk = when {
+                    runtime.usingFallbackProxy && settings.fallbackProxyUri.isNotBlank() ->
+                        Mobile.probeYouTubeThroughFallback(settings.fallbackProxyUri, protector, 5000).success
+                    runtime.usingWarp ->
+                        Mobile.probeURLThroughWarp("https://www.youtube.com/generate_204", 5000).success
+                    else ->
+                        autoPicker.probeYouTubeViaLocalSocks(ByeDpiProcessService.DEFAULT_PORT).success
                 }
 
                 if (ytOk) {
@@ -375,6 +385,8 @@ class DotProxyVpnService : VpnService() {
                     activeStrategyName = "",
                     usingFallbackProxy = false,
                     metaUsingFallback = false,
+                    usingWarp = false,
+                    metaUsingWarp = false,
                     usingTgWorker = false,
                     lastError = null
                 )

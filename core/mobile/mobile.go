@@ -17,6 +17,7 @@ import (
 	"dotproxy/core/router"
 	"dotproxy/core/tgws"
 	"dotproxy/core/tun"
+	"dotproxy/core/warp"
 
 	xproxy "golang.org/x/net/proxy"
 )
@@ -45,7 +46,129 @@ var (
 	engine     *tun.Engine
 	curRouter  *router.Router
 	protectSrv *router.ProtectServer
+	warpTun    *warp.Tunnel
 )
+
+// GenerateWarpKeyPairJson returns {"private_key":"...","public_key":"..."} in base64.
+func GenerateWarpKeyPairJson() (string, error) {
+	return warp.GenerateKeyPairJSON()
+}
+
+// ConnectWarp establishes or reuses an embedded Cloudflare WARP + AmneziaWG tunnel
+// and returns the active endpoint ("ip:port") on success.
+func ConnectWarp(
+	privateKeyBase64 string,
+	peerPublicKeyBase64 string,
+	clientIDBase64 string,
+	localAddressV4 string,
+	preferredEndpoint string,
+	protector Protector,
+	listener EventListener,
+) (string, error) {
+	mu.Lock()
+	if warpTun != nil {
+		ep := warpTun.Endpoint()
+		mu.Unlock()
+		return ep, nil
+	}
+	mu.Unlock()
+
+	r := router.New(router.Config{}, protector, nil)
+	resolveFn := func(ctx context.Context, host string) (net.IP, error) {
+		csv, err := doh.LookupIPv4(ctx, host, r.ProtectedDial)
+		if err != nil || csv == "" {
+			return nil, fmt.Errorf("doh resolve %s: %w", host, err)
+		}
+		first := csv
+		for i := 0; i < len(csv); i++ {
+			if csv[i] == ',' {
+				first = csv[:i]
+				break
+			}
+		}
+		ip := net.ParseIP(first)
+		if ip == nil {
+			return nil, fmt.Errorf("invalid ip %s", first)
+		}
+		return ip, nil
+	}
+	protectFn := func(fd int32) bool {
+		if protector == nil {
+			return true
+		}
+		return protector.Protect(fd)
+	}
+	logFn := func(msg string) {
+		if listener != nil {
+			listener.OnLog(msg)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
+	defer cancel()
+
+	tun, err := warp.ConnectAndVerify(ctx, warp.AccountConfig{
+		PrivateKeyBase64:    privateKeyBase64,
+		PeerPublicKeyBase64: peerPublicKeyBase64,
+		ClientIDBase64:      clientIDBase64,
+		LocalAddressV4:      localAddressV4,
+		PreferredEndpoint:   preferredEndpoint,
+	}, protectFn, resolveFn, logFn)
+	if err != nil {
+		return "", err
+	}
+
+	mu.Lock()
+	if warpTun != nil {
+		warpTun.Close()
+	}
+	warpTun = tun
+	if curRouter != nil {
+		cfg := curRouter.GetConfig()
+		cfg.WarpTunnel = tun
+		curRouter.UpdateConfig(cfg)
+	}
+	mu.Unlock()
+
+	return tun.Endpoint(), nil
+}
+
+// ProbeURLThroughWarp tests reachability of a specific HTTPS URL (e.g. Instagram/YouTube)
+// through the currently connected embedded Cloudflare WARP tunnel.
+func ProbeURLThroughWarp(targetURL string, timeoutMs int32) *ProbeResult {
+	mu.Lock()
+	wt := warpTun
+	mu.Unlock()
+	if wt == nil {
+		return &ProbeResult{Success: false, Error: "WARP tunnel not connected"}
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 7000
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	latency, err := wt.ProbeURL(ctx, targetURL)
+	if err != nil {
+		return &ProbeResult{Success: false, Error: err.Error()}
+	}
+	return &ProbeResult{
+		Success:      true,
+		LatencyMs:    latency,
+		UsedFallback: true,
+	}
+}
+
+// DisconnectWarp closes any active embedded Cloudflare WARP tunnel.
+func DisconnectWarp() {
+	mu.Lock()
+	wt := warpTun
+	warpTun = nil
+	mu.Unlock()
+	if wt != nil {
+		wt.Close()
+	}
+}
 
 // StartProtectServer starts the Unix domain socket server for ByeDPI `--protect-path` (-P).
 func StartProtectServer(sockPath string, protector Protector) error {
@@ -73,7 +196,7 @@ func StopProtectServer() {
 	}
 }
 
-// Start launches the gVisor TUN stack + router + embedded tg-ws-proxy + DoH.
+// Start launches the gVisor TUN stack + router + embedded tg-ws-proxy + DoH + optional WARP.
 func Start(
 	tunFD int32,
 	mtu int32,
@@ -83,6 +206,8 @@ func Start(
 	fallbackURI string,
 	useFallback bool,
 	metaUseFallback bool,
+	useWarp bool,
+	metaUseWarp bool,
 	protector Protector,
 	listener EventListener,
 ) error {
@@ -107,6 +232,9 @@ func Start(
 		FallbackURI:     fallbackURI,
 		UseFallback:     useFallback,
 		MetaUseFallback: metaUseFallback,
+		WarpTunnel:      warpTun,
+		UseWarp:         useWarp,
+		MetaUseWarp:     metaUseWarp,
 	}, protector, logFn)
 
 	eng, err := tun.Start(int(tunFD), int(mtu), r)
@@ -119,7 +247,7 @@ func Start(
 	return nil
 }
 
-// UpdateConfig hot-swaps ByeDPI address, QUIC drop, CF Worker, or fallback mode without restarting VPN.
+// UpdateConfig hot-swaps ByeDPI address, QUIC drop, CF Worker, WARP, or fallback mode without restarting VPN.
 func UpdateConfig(
 	byedpiSocksAddr string,
 	dropQUIC bool,
@@ -127,9 +255,12 @@ func UpdateConfig(
 	fallbackURI string,
 	useFallback bool,
 	metaUseFallback bool,
+	useWarp bool,
+	metaUseWarp bool,
 ) {
 	mu.Lock()
 	r := curRouter
+	wt := warpTun
 	mu.Unlock()
 	if r != nil {
 		r.UpdateConfig(router.Config{
@@ -139,18 +270,27 @@ func UpdateConfig(
 			FallbackURI:     fallbackURI,
 			UseFallback:     useFallback,
 			MetaUseFallback: metaUseFallback,
+			WarpTunnel:      wt,
+			UseWarp:         useWarp,
+			MetaUseWarp:     metaUseWarp,
 		})
 	}
 }
 
-// Stop terminates the TUN engine cleanly.
+// Stop terminates the TUN engine and any active WARP tunnel cleanly.
 func Stop() {
 	mu.Lock()
-	defer mu.Unlock()
-	if engine != nil {
-		engine.Close()
-		engine = nil
-		curRouter = nil
+	eng := engine
+	wt := warpTun
+	engine = nil
+	curRouter = nil
+	warpTun = nil
+	mu.Unlock()
+	if eng != nil {
+		eng.Close()
+	}
+	if wt != nil {
+		wt.Close()
 	}
 }
 
@@ -172,6 +312,7 @@ func GetStatsJson() string {
 	payload := map[string]int64{
 		"tg_connections":       r.Stats.TgConnections.Load(),
 		"dpi_connections":      r.Stats.DpiConnections.Load(),
+		"warp_connections":     r.Stats.WarpConnections.Load(),
 		"fallback_connections": r.Stats.FallbackConnections.Load(),
 		"quic_dropped":         r.Stats.QuicDropped.Load(),
 		"active_connections":   r.Stats.ActiveConnections.Load(),

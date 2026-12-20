@@ -7,6 +7,7 @@ import com.dotproxy.app.data.ServiceStatus
 import com.dotproxy.app.data.SettingsRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import mobile.EventListener
 import mobile.Mobile
 import mobile.Protector
 import okhttp3.ConnectionPool
@@ -24,6 +25,8 @@ data class AutoPickResult(
     val strategy: DpiStrategy?,
     val useFallbackProxy: Boolean,
     val metaUseFallback: Boolean,
+    val useWarp: Boolean,
+    val metaUseWarp: Boolean,
     val youtubeStatus: ServiceStatus,
     val telegramStatus: ServiceStatus,
     val whatsappStatus: ServiceStatus,
@@ -40,21 +43,37 @@ data class SocksProbeOutcome(
     val error: String? = null
 )
 
+private data class MetaProbeOutcome(
+    val waStatus: ServiceStatus,
+    val igStatus: ServiceStatus,
+    val metaUseFallback: Boolean,
+    val metaUseWarp: Boolean
+)
+
 /**
  * Automates strategy selection, remote strategies.json refresh, DoH-protected probing
- * for YouTube, Telegram, WhatsApp, and Instagram, and network-aware caching.
+ * for YouTube, Telegram, WhatsApp, and Instagram, plus zero-config Cloudflare WARP + AmneziaWG
+ * fallback for IP-blocked Instagram/Meta (and YouTube fallback).
  */
 class AutoPickerEngine(
     private val context: Context,
     private val repository: SettingsRepository,
     private val byeDpi: ByeDpiController
 ) {
+    private val warpManager = WarpManager(repository)
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
     private val dohCache = ConcurrentHashMap<String, List<InetAddress>>()
+
+    private val goLogger = object : EventListener {
+        override fun onLog(message: String) {
+            SettingsRepository.appendLog(message)
+        }
+    }
 
     private fun buildDoHDns(protector: Protector?): Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
@@ -136,7 +155,7 @@ class AutoPickerEngine(
         val url = repository.getSettings().remoteStrategiesUrl
         if (url.isBlank()) return@withContext false
         runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "DotProxy/1.1.0").build()
+            val req = Request.Builder().url(url).header("User-Agent", "DotProxy/1.2.0").build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use false
                 val body = resp.body?.string() ?: return@use false
@@ -178,78 +197,129 @@ class AutoPickerEngine(
     }
 
     /**
-     * Probes WhatsApp & Instagram through local ByeDPI (+ DoH) first, and automatically
-     * activates selective Meta fallback routing if Instagram is IP-blocked by the ISP
-     * and a fallback proxy URI is configured.
+     * Probes WhatsApp & Instagram:
+     * 1. First through local ByeDPI (+ DoH).
+     * 2. If Instagram/Meta is IP-blocked by the ISP:
+     *    a) Uses manual fallbackProxyUri if configured & working.
+     *    b) Otherwise automatically connects embedded free Cloudflare WARP + AmneziaWG!
      */
     private suspend fun probeMetaServices(
         selectedStrategy: DpiStrategy?,
         globalFallback: Boolean,
+        globalWarp: Boolean,
         fallbackUri: String,
         protector: Protector,
         onProgress: (String) -> Unit
-    ): Triple<ServiceStatus, ServiceStatus, Boolean> = withContext(Dispatchers.IO) {
+    ): MetaProbeOutcome = withContext(Dispatchers.IO) {
         onProgress("Проверяем WhatsApp и Instagram…")
 
         if (globalFallback && fallbackUri.isNotBlank()) {
             val waFb = Mobile.probeURLThroughFallback("https://web.whatsapp.com/", fallbackUri, protector, 6000)
             val igFb = Mobile.probeURLThroughFallback("https://www.instagram.com/favicon.ico", fallbackUri, protector, 6000)
-            return@withContext Triple(
-                if (waFb.success) ServiceStatus.FALLBACK else ServiceStatus.FAILED,
-                if (igFb.success) ServiceStatus.FALLBACK else ServiceStatus.FAILED,
-                true
+            return@withContext MetaProbeOutcome(
+                waStatus = if (waFb.success) ServiceStatus.FALLBACK else ServiceStatus.FAILED,
+                igStatus = if (igFb.success) ServiceStatus.FALLBACK else ServiceStatus.FAILED,
+                metaUseFallback = true,
+                metaUseWarp = false
+            )
+        }
+
+        if (globalWarp) {
+            val waW = Mobile.probeURLThroughWarp("https://web.whatsapp.com/", 6000)
+            val igW = Mobile.probeURLThroughWarp("https://www.instagram.com/favicon.ico", 6000)
+            return@withContext MetaProbeOutcome(
+                waStatus = if (waW.success) ServiceStatus.FALLBACK else ServiceStatus.FAILED,
+                igStatus = if (igW.success) ServiceStatus.FALLBACK else ServiceStatus.FAILED,
+                metaUseFallback = false,
+                metaUseWarp = true
             )
         }
 
         var waLocalOk = false
         var igLocalOk = false
+        var probeRunning = false
 
-        if (selectedStrategy != null) {
-            try {
-                if (byeDpi.startProbe(selectedStrategy.args, ByeDpiProcessService.PROBE_PORT)) {
-                    val socksClient = buildSocksClient(ByeDpiProcessService.PROBE_PORT, protector, timeoutMs = 4000)
-                    waLocalOk = requestWithWarmup(socksClient, "https://web.whatsapp.com/", attempts = 2).isSuccess
-                    igLocalOk = requestWithWarmup(socksClient, "https://www.instagram.com/favicon.ico", attempts = 2).isSuccess
+        try {
+            if (selectedStrategy != null && byeDpi.startProbe(selectedStrategy.args, ByeDpiProcessService.PROBE_PORT)) {
+                probeRunning = true
+                val socksClient = buildSocksClient(ByeDpiProcessService.PROBE_PORT, protector, timeoutMs = 2800)
+                waLocalOk = requestWithWarmup(socksClient, "https://web.whatsapp.com/", attempts = 2).isSuccess
+                igLocalOk = requestWithWarmup(socksClient, "https://www.instagram.com/favicon.ico", attempts = 1).isSuccess
+            }
+
+            if (!waLocalOk) {
+                val directClient = buildSocksClient(port = null, protector = protector, timeoutMs = 3500)
+                waLocalOk = requestWithWarmup(directClient, "https://web.whatsapp.com/", attempts = 1).isSuccess
+            }
+
+            var waStatus = if (waLocalOk) ServiceStatus.OK else ServiceStatus.FAILED
+            var igStatus = if (igLocalOk) ServiceStatus.OK else ServiceStatus.FAILED
+            var metaUseFallback = false
+            var metaUseWarp = false
+
+            // Option A: User manually configured an external fallback proxy
+            if ((!igLocalOk || !waLocalOk) && fallbackUri.isNotBlank()) {
+                val igFb = if (!igLocalOk) {
+                    Mobile.probeURLThroughFallback("https://www.instagram.com/favicon.ico", fallbackUri, protector, 6500).success
+                } else false
+                val waFb = if (!waLocalOk) {
+                    Mobile.probeURLThroughFallback("https://web.whatsapp.com/", fallbackUri, protector, 6500).success
+                } else false
+
+                if (igFb || waFb) {
+                    metaUseFallback = true
+                    if (!igLocalOk && igFb) igStatus = ServiceStatus.FALLBACK
+                    if (!waLocalOk && waFb) waStatus = ServiceStatus.FALLBACK
+                    SettingsRepository.appendLog("Meta (IG/WA): включён внешний резервный прокси")
                 }
-            } finally {
+            }
+
+            // Option B: Zero-config embedded free Cloudflare WARP + AmneziaWG!
+            if (!metaUseFallback && (!igLocalOk || !waLocalOk)) {
+                onProgress("Подключаем Cloudflare WARP для Instagram…")
+                val activeSocksPort = if (probeRunning) ByeDpiProcessService.PROBE_PORT else null
+                val warpConnected = warpManager.connectTunnel(
+                    dns = buildDoHDns(protector),
+                    byeDpiPort = activeSocksPort,
+                    protector = protector,
+                    logger = goLogger
+                )
+                if (warpConnected) {
+                    val igWarp = if (!igLocalOk) {
+                        Mobile.probeURLThroughWarp("https://www.instagram.com/favicon.ico", 6500).success
+                    } else false
+                    val waWarp = if (!waLocalOk) {
+                        Mobile.probeURLThroughWarp("https://web.whatsapp.com/", 6500).success
+                    } else false
+
+                    if (igWarp || waWarp) {
+                        metaUseWarp = true
+                        if (!igLocalOk && igWarp) igStatus = ServiceStatus.FALLBACK
+                        if (!waLocalOk && waWarp) waStatus = ServiceStatus.FALLBACK
+                        SettingsRepository.appendLog("Instagram/Meta: работает через бесплатный Cloudflare WARP+AWG")
+                    } else {
+                        Mobile.disconnectWarp()
+                    }
+                }
+            }
+
+            if (igStatus == ServiceStatus.FAILED) {
+                SettingsRepository.appendLog("Instagram: блок по IP, и WARP заблокирован оператором (можно добавить VLESS прокси)")
+            } else {
+                SettingsRepository.appendLog("Instagram: $igStatus | WhatsApp: $waStatus")
+            }
+
+            return@withContext MetaProbeOutcome(
+                waStatus = waStatus,
+                igStatus = igStatus,
+                metaUseFallback = metaUseFallback,
+                metaUseWarp = metaUseWarp
+            )
+        } finally {
+            if (probeRunning) {
                 byeDpi.stopProbe()
             }
         }
-
-        // Also check direct DoH for WhatsApp in case WhatsApp works directly without DPI
-        if (!waLocalOk) {
-            val directClient = buildSocksClient(port = null, protector = protector, timeoutMs = 3500)
-            waLocalOk = requestWithWarmup(directClient, "https://web.whatsapp.com/", attempts = 1).isSuccess
-        }
-
-        var waStatus = if (waLocalOk) ServiceStatus.OK else ServiceStatus.FAILED
-        var igStatus = if (igLocalOk) ServiceStatus.OK else ServiceStatus.FAILED
-        var metaUseFallback = false
-
-        // If Instagram (or WhatsApp) failed locally (ISP IP-ban on Meta subnets), test selective fallback proxy!
-        if ((!igLocalOk || !waLocalOk) && fallbackUri.isNotBlank()) {
-            val igFb = if (!igLocalOk) {
-                Mobile.probeURLThroughFallback("https://www.instagram.com/favicon.ico", fallbackUri, protector, 6500).success
-            } else false
-            val waFb = if (!waLocalOk) {
-                Mobile.probeURLThroughFallback("https://web.whatsapp.com/", fallbackUri, protector, 6500).success
-            } else false
-
-            if (igFb || waFb) {
-                metaUseFallback = true
-                if (!igLocalOk && igFb) igStatus = ServiceStatus.FALLBACK
-                if (!waLocalOk && waFb) waStatus = ServiceStatus.FALLBACK
-                SettingsRepository.appendLog("Meta (IG/WA): включён выборочный маршрут через резервный прокси")
-            }
-        }
-
-        if (igStatus == ServiceStatus.FAILED) {
-            SettingsRepository.appendLog("Instagram: блок по IP у провайдера (для IG нужен резервный прокси в Режиме эксперта)")
-        } else {
-            SettingsRepository.appendLog("Instagram: $igStatus | WhatsApp: $waStatus")
-        }
-
-        Triple(waStatus, igStatus, metaUseFallback)
     }
 
     suspend fun pickBestProfile(
@@ -281,15 +351,18 @@ class AutoPickerEngine(
             if (manual != null) {
                 SettingsRepository.appendLog("Ручной профиль: ${manual.name}")
                 val manualProbe = probeStrategy(manual, protector)
-                val (waSt, igSt, metaFb) = probeMetaServices(manual, false, settings.fallbackProxyUri, protector, onProgress)
+                val meta = probeMetaServices(manual, false, false, settings.fallbackProxyUri, protector, onProgress)
+                if (!meta.metaUseWarp) Mobile.disconnectWarp()
                 return@withContext AutoPickResult(
                     strategy = manual,
                     useFallbackProxy = false,
-                    metaUseFallback = metaFb,
+                    metaUseFallback = meta.metaUseFallback,
+                    useWarp = false,
+                    metaUseWarp = meta.metaUseWarp,
                     youtubeStatus = if (manualProbe.success) ServiceStatus.OK else ServiceStatus.FAILED,
                     telegramStatus = tgStatus,
-                    whatsappStatus = waSt,
-                    instagramStatus = igSt,
+                    whatsappStatus = meta.waStatus,
+                    instagramStatus = meta.igStatus,
                     usingTgWorker = usingTgWorker,
                     latencyMs = manualProbe.latencyMs,
                     diagnosticNote = manualProbe.error
@@ -305,19 +378,43 @@ class AutoPickerEngine(
                     onProgress("Проверяем резервный канал…")
                     val fbRes = Mobile.probeYouTubeThroughFallback(settings.fallbackProxyUri, protector, 6000)
                     if (fbRes.success) {
-                        SettingsRepository.appendLog("Кэш ($networkKey): резервный прокси OK (${fbRes.latencyMs}ms)")
-                        val (waSt, igSt, _) = probeMetaServices(null, true, settings.fallbackProxyUri, protector, onProgress)
+                        Mobile.disconnectWarp()
+                        val meta = probeMetaServices(null, true, false, settings.fallbackProxyUri, protector, onProgress)
                         return@withContext AutoPickResult(
                             strategy = null,
                             useFallbackProxy = true,
                             metaUseFallback = true,
+                            useWarp = false,
+                            metaUseWarp = false,
                             youtubeStatus = ServiceStatus.FALLBACK,
                             telegramStatus = tgStatus,
-                            whatsappStatus = waSt,
-                            instagramStatus = igSt,
+                            whatsappStatus = meta.waStatus,
+                            instagramStatus = meta.igSt(),
                             usingTgWorker = usingTgWorker,
                             latencyMs = fbRes.latencyMs
                         )
+                    }
+                } else if (cached.useWarp) {
+                    onProgress("Подключаем Cloudflare WARP…")
+                    val warpOk = warpManager.connectTunnel(buildDoHDns(protector), null, protector, goLogger)
+                    if (warpOk) {
+                        val ytWarp = Mobile.probeURLThroughWarp("https://www.youtube.com/generate_204", 6000)
+                        if (ytWarp.success) {
+                            val meta = probeMetaServices(null, false, true, settings.fallbackProxyUri, protector, onProgress)
+                            return@withContext AutoPickResult(
+                                strategy = null,
+                                useFallbackProxy = false,
+                                metaUseFallback = false,
+                                useWarp = true,
+                                metaUseWarp = true,
+                                youtubeStatus = ServiceStatus.FALLBACK,
+                                telegramStatus = tgStatus,
+                                whatsappStatus = meta.waStatus,
+                                instagramStatus = meta.igStatus,
+                                usingTgWorker = usingTgWorker,
+                                latencyMs = ytWarp.latencyMs
+                            )
+                        }
                     }
                 } else {
                     val cachedStrategy = strategies.firstOrNull { it.id == cached.strategyId }
@@ -326,15 +423,18 @@ class AutoPickerEngine(
                         val probe = probeStrategy(cachedStrategy, protector)
                         if (probe.success) {
                             SettingsRepository.appendLog("Кэш ($networkKey): ${cachedStrategy.name} OK (${probe.latencyMs}ms)")
-                            val (waSt, igSt, metaFb) = probeMetaServices(cachedStrategy, false, settings.fallbackProxyUri, protector, onProgress)
+                            val meta = probeMetaServices(cachedStrategy, false, false, settings.fallbackProxyUri, protector, onProgress)
+                            if (!meta.metaUseWarp) Mobile.disconnectWarp()
                             return@withContext AutoPickResult(
                                 strategy = cachedStrategy,
                                 useFallbackProxy = false,
-                                metaUseFallback = metaFb,
+                                metaUseFallback = meta.metaUseFallback,
+                                useWarp = false,
+                                metaUseWarp = meta.metaUseWarp,
                                 youtubeStatus = ServiceStatus.OK,
                                 telegramStatus = tgStatus,
-                                whatsappStatus = waSt,
-                                instagramStatus = igSt,
+                                whatsappStatus = meta.waStatus,
+                                instagramStatus = meta.igStatus,
                                 usingTgWorker = usingTgWorker,
                                 latencyMs = probe.latencyMs
                             )
@@ -355,13 +455,16 @@ class AutoPickerEngine(
                 "Тест [${strategy.name}]: ok=${res.success} ${res.latencyMs}ms ${res.error ?: ""}"
             )
             if (res.success) {
-                val (waSt, igSt, metaFb) = probeMetaServices(strategy, false, settings.fallbackProxyUri, protector, onProgress)
+                val meta = probeMetaServices(strategy, false, false, settings.fallbackProxyUri, protector, onProgress)
+                if (!meta.metaUseWarp) Mobile.disconnectWarp()
                 repository.saveNetworkProfile(
                     networkKey,
                     NetworkProfileRecord(
                         strategyId = strategy.id,
                         useFallback = false,
-                        metaUseFallback = metaFb,
+                        metaUseFallback = meta.metaUseFallback,
+                        useWarp = false,
+                        metaUseWarp = meta.metaUseWarp,
                         latencyMs = res.latencyMs,
                         verifiedAtEpochMs = System.currentTimeMillis()
                     )
@@ -369,11 +472,13 @@ class AutoPickerEngine(
                 return@withContext AutoPickResult(
                     strategy = strategy,
                     useFallbackProxy = false,
-                    metaUseFallback = metaFb,
+                    metaUseFallback = meta.metaUseFallback,
+                    useWarp = false,
+                    metaUseWarp = meta.metaUseWarp,
                     youtubeStatus = ServiceStatus.OK,
                     telegramStatus = tgStatus,
-                    whatsappStatus = waSt,
-                    instagramStatus = igSt,
+                    whatsappStatus = meta.waStatus,
+                    instagramStatus = meta.igStatus,
                     usingTgWorker = usingTgWorker,
                     latencyMs = res.latencyMs
                 )
@@ -385,19 +490,22 @@ class AutoPickerEngine(
             refreshRemoteStrategiesIfPossible()
         }
 
-        // 6. Optional external fallback proxy (SOCKS5 / HTTPS / VLESS-WS)
+        // 6. Optional manual external fallback proxy (SOCKS5 / HTTPS / VLESS-WS)
         if (settings.fallbackProxyUri.isNotBlank()) {
             onProgress("Подключаем резервный канал…")
             val fbRes = Mobile.probeYouTubeThroughFallback(settings.fallbackProxyUri, protector, 8000)
             SettingsRepository.appendLog("Фолбэк YouTube: ok=${fbRes.success} ${fbRes.latencyMs}ms ${fbRes.error ?: ""}")
             if (fbRes.success) {
-                val (waSt, igSt, _) = probeMetaServices(null, true, settings.fallbackProxyUri, protector, onProgress)
+                Mobile.disconnectWarp()
+                val meta = probeMetaServices(null, true, false, settings.fallbackProxyUri, protector, onProgress)
                 repository.saveNetworkProfile(
                     networkKey,
                     NetworkProfileRecord(
                         strategyId = "fallback",
                         useFallback = true,
                         metaUseFallback = true,
+                        useWarp = false,
+                        metaUseWarp = false,
                         latencyMs = fbRes.latencyMs,
                         verifiedAtEpochMs = System.currentTimeMillis()
                     )
@@ -406,10 +514,12 @@ class AutoPickerEngine(
                     strategy = null,
                     useFallbackProxy = true,
                     metaUseFallback = true,
+                    useWarp = false,
+                    metaUseWarp = false,
                     youtubeStatus = ServiceStatus.FALLBACK,
                     telegramStatus = tgStatus,
-                    whatsappStatus = waSt,
-                    instagramStatus = igSt,
+                    whatsappStatus = meta.waStatus,
+                    instagramStatus = meta.igStatus,
                     usingTgWorker = usingTgWorker,
                     latencyMs = fbRes.latencyMs
                 )
@@ -417,16 +527,60 @@ class AutoPickerEngine(
             lastProbeErr = fbRes.error
         }
 
+        // 7. Zero-config embedded Cloudflare WARP + AmneziaWG fallback for both YouTube & Instagram!
+        onProgress("Пробуем бесплатный Cloudflare WARP…")
         val defaultStrategy = strategies.firstOrNull()
-        val (waSt, igSt, metaFb) = probeMetaServices(defaultStrategy, false, settings.fallbackProxyUri, protector, onProgress)
+        var ytViaWarp = false
+        var warpLatency = 0L
+        if (warpManager.connectTunnel(buildDoHDns(protector), null, protector, goLogger)) {
+            val ytW = Mobile.probeURLThroughWarp("https://www.youtube.com/generate_204", 6500)
+            if (ytW.success) {
+                ytViaWarp = true
+                warpLatency = ytW.latencyMs
+            }
+        }
+
+        if (ytViaWarp) {
+            val meta = probeMetaServices(null, false, true, settings.fallbackProxyUri, protector, onProgress)
+            repository.saveNetworkProfile(
+                networkKey,
+                NetworkProfileRecord(
+                    strategyId = "warp",
+                    useFallback = false,
+                    metaUseFallback = false,
+                    useWarp = true,
+                    metaUseWarp = true,
+                    latencyMs = warpLatency,
+                    verifiedAtEpochMs = System.currentTimeMillis()
+                )
+            )
+            return@withContext AutoPickResult(
+                strategy = null,
+                useFallbackProxy = false,
+                metaUseFallback = false,
+                useWarp = true,
+                metaUseWarp = true,
+                youtubeStatus = ServiceStatus.FALLBACK,
+                telegramStatus = tgStatus,
+                whatsappStatus = meta.waStatus,
+                instagramStatus = meta.igStatus,
+                usingTgWorker = usingTgWorker,
+                latencyMs = warpLatency
+            )
+        }
+
+        val meta = probeMetaServices(defaultStrategy, false, false, settings.fallbackProxyUri, protector, onProgress)
+        if (!meta.metaUseWarp) Mobile.disconnectWarp()
         AutoPickResult(
             strategy = defaultStrategy,
             useFallbackProxy = false,
-            metaUseFallback = metaFb,
+            metaUseFallback = meta.metaUseFallback,
+            useWarp = false,
+            metaUseWarp = meta.metaUseWarp,
             youtubeStatus = ServiceStatus.FAILED,
             telegramStatus = tgStatus,
-            whatsappStatus = waSt,
-            instagramStatus = igSt,
+            whatsappStatus = meta.waStatus,
+            instagramStatus = meta.igStatus,
             usingTgWorker = usingTgWorker,
             latencyMs = 0,
             diagnosticNote = lastProbeErr ?: tgProbe?.error
@@ -446,3 +600,5 @@ class AutoPickerEngine(
         }
     }
 }
+
+private fun MetaProbeOutcome.igSt(): ServiceStatus = igStatus
