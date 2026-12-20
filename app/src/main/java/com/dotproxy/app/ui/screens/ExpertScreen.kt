@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dotproxy.app.BuildConfig
 import com.dotproxy.app.data.AppSettings
 import com.dotproxy.app.data.DpiStrategy
 import com.dotproxy.app.data.ParticleShape
@@ -51,6 +52,8 @@ fun ExpertScreen(
     settings: AppSettings,
     strategies: List<DpiStrategy>,
     logs: List<String>,
+    updateCheckStatus: String?,
+    onCheckUpdateNow: () -> Unit,
     onSaveSettings: (AppSettings) -> Unit,
     onClearCache: () -> Unit,
     onClearLogs: () -> Unit,
@@ -192,6 +195,22 @@ fun ExpertScreen(
                 label = "GitHub репозиторий для автообновления APK",
                 placeholder = "owner/repo"
             )
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onCheckUpdateNow,
+                    border = BorderStroke(1.dp, DotifyColors.BorderHairline)
+                ) {
+                    Text("Проверить обновления", color = DotifyColors.TextPrimary)
+                }
+                Text(
+                    text = updateCheckStatus ?: "Текущая: v${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
         }
 
         // Save button

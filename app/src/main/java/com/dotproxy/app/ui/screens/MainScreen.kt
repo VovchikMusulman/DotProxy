@@ -60,6 +60,7 @@ fun MainScreen(
     runtime: RuntimeSnapshot,
     particleShape: ParticleShape,
     availableUpdateVersion: String?,
+    updateDownloadPercent: Int?,
     onToggleClick: () -> Unit,
     onRepairClick: () -> Unit,
     onUpdateClick: () -> Unit,
@@ -172,9 +173,21 @@ fun MainScreen(
                             }
                         )
                     }
-                    if (!availableUpdateVersion.isNullOrBlank()) {
+                    if (updateDownloadPercent != null) {
+                        val progressLabel = if (updateDownloadPercent >= 100) {
+                            "Установка…"
+                        } else {
+                            "Скачивание ${updateDownloadPercent}%…"
+                        }
                         ActionPillButton(
-                            label = "Обновить до $availableUpdateVersion",
+                            label = progressLabel,
+                            icon = Icons.Rounded.Download,
+                            accent = true,
+                            onClick = {}
+                        )
+                    } else if (!availableUpdateVersion.isNullOrBlank()) {
+                        ActionPillButton(
+                            label = "Обновить до v$availableUpdateVersion",
                             icon = Icons.Rounded.Download,
                             accent = true,
                             onClick = onUpdateClick

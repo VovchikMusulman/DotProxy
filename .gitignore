@@ -11,6 +11,7 @@ captures/
 *.aab
 *.jks
 *.keystore
+keystore/
 
 # Go Core build outputs
 core/build/

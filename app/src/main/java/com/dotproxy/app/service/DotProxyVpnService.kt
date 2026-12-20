@@ -24,6 +24,8 @@ import com.dotproxy.app.engine.ByeDpiController
 import com.dotproxy.app.engine.ByeDpiProcessService
 import com.dotproxy.app.engine.NetworkIdentifier
 import com.dotproxy.app.ui.MainActivity
+import com.dotproxy.app.updater.ApkUpdater
+import com.dotproxy.app.updater.UpdateInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,6 +50,7 @@ class DotProxyVpnService : VpnService() {
     private var watchdogJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var currentNetworkKey: String = ""
+    private var lastNotifiedUpdateVersion: String = ""
 
     private val protector = object : Protector {
         override fun protect(fd: Int): Boolean {
@@ -327,10 +330,21 @@ class DotProxyVpnService : VpnService() {
     private fun startWatchdog() {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
+            // Check for new app release quietly right after connecting
+            checkAndNotifyAppUpdate()
+
             var consecutiveFailures = 0
+            var ticksSinceUpdateCheck = 0
             while (isActive) {
                 delay(90_000) // Check every 90 seconds quietly
                 if (!NetworkIdentifier.isOnline(this@DotProxyVpnService)) continue
+
+                ticksSinceUpdateCheck++
+                if (ticksSinceUpdateCheck >= 160) { // Every ~4 hours
+                    ticksSinceUpdateCheck = 0
+                    checkAndNotifyAppUpdate()
+                }
+
                 val runtime = SettingsRepository.runtime.value
                 if (runtime.state != ConnectionState.CONNECTED) continue
 
@@ -419,6 +433,7 @@ class DotProxyVpnService : VpnService() {
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "DotProxy защита",
@@ -427,8 +442,47 @@ class DotProxyVpnService : VpnService() {
                 description = "Статус локальной работы YouTube и Telegram"
                 setShowBadge(false)
             }
-            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+            val updateChannel = NotificationChannel(
+                UPDATE_CHANNEL_ID,
+                "Обновления DotProxy",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Уведомления о выходе новых версий приложения"
+            }
+            nm?.createNotificationChannel(channel)
+            nm?.createNotificationChannel(updateChannel)
         }
+    }
+
+    private suspend fun checkAndNotifyAppUpdate() {
+        val repo = repository.getSettings().githubReleasesRepo
+        val info = ApkUpdater(this).checkForUpdate(repo) ?: return
+        SettingsRepository.setAvailableUpdate(info)
+        if (info.versionName != lastNotifiedUpdateVersion) {
+            lastNotifiedUpdateVersion = info.versionName
+            showUpdateNotification(info)
+        }
+    }
+
+    private fun showUpdateNotification(info: UpdateInfo) {
+        val updateIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_START_UPDATE, true)
+        }
+        val pending = PendingIntent.getActivity(
+            this,
+            202,
+            updateIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notification = NotificationCompat.Builder(this, UPDATE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_dotproxy_tile)
+            .setContentTitle("Доступно обновление DotProxy v${info.versionName}")
+            .setContentText("Нажмите, чтобы обновить приложение поверх текущего")
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        getSystemService(NotificationManager::class.java)?.notify(UPDATE_NOTIFICATION_ID, notification)
     }
 
     private fun buildNotification(text: String): Notification {
@@ -461,7 +515,9 @@ class DotProxyVpnService : VpnService() {
         const val ACTION_STOP = "com.dotproxy.app.VPN_STOP"
         const val ACTION_REPAIR = "com.dotproxy.app.VPN_REPAIR"
         private const val CHANNEL_ID = "dotproxy_vpn"
+        private const val UPDATE_CHANNEL_ID = "dotproxy_updates"
         private const val NOTIFICATION_ID = 101
+        private const val UPDATE_NOTIFICATION_ID = 102
 
         fun start(context: Context) {
             val intent = Intent(context, DotProxyVpnService::class.java).setAction(ACTION_START)

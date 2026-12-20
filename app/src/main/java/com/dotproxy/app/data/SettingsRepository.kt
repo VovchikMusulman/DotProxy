@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.dotproxy.app.updater.UpdateInfo
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -186,6 +187,13 @@ class SettingsRepository(private val context: Context) {
 
         private val _runtime = MutableStateFlow(RuntimeSnapshot())
         val runtime: StateFlow<RuntimeSnapshot> = _runtime.asStateFlow()
+
+        private val _availableUpdate = MutableStateFlow<UpdateInfo?>(null)
+        val availableUpdate: StateFlow<UpdateInfo?> = _availableUpdate.asStateFlow()
+
+        fun setAvailableUpdate(info: UpdateInfo?) {
+            _availableUpdate.value = info
+        }
 
         fun updateRuntime(transform: (RuntimeSnapshot) -> RuntimeSnapshot) {
             _runtime.value = transform(_runtime.value)

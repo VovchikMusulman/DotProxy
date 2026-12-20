@@ -10,7 +10,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 /**
- * Automatically starts DotProxy on phone or Android TV boot (once VPN permission was granted).
+ * Automatically starts DotProxy on phone/TV boot AND seamlessly resumes protection
+ * right after an in-place APK self-update (MY_PACKAGE_REPLACED).
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -27,7 +28,12 @@ class BootReceiver : BroadcastReceiver() {
             try {
                 val repo = (context.applicationContext as DotProxyApp).repository
                 val settings = repo.getSettings()
-                if (settings.autoStartOnBoot && VpnService.prepare(context) == null) {
+                val shouldStart = if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                    settings.lastEnabled || settings.autoStartOnBoot
+                } else {
+                    settings.autoStartOnBoot
+                }
+                if (shouldStart && VpnService.prepare(context) == null) {
                     DotProxyVpnService.start(context)
                 }
             } finally {
