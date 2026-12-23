@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"dotproxy/core/diag"
 	"dotproxy/core/doh"
 	"dotproxy/core/fallback"
 	"dotproxy/core/router"
@@ -48,6 +49,44 @@ var (
 	protectSrv *router.ProtectServer
 	warpTun    *warp.Tunnel
 )
+
+// DiagResult is returned to Kotlin with exact ISP/TSPU diagnostics and calibrated Fake TTLs.
+type DiagResult struct {
+	YoutubeIP          string
+	TcpReachable       bool
+	TcpLatencyMs       int64
+	DirectTlsWorks     bool
+	WhiteSniWorks      bool
+	WhiteSniDomain     string
+	ServerHops         int32
+	RecommendedFakeTTL int32
+	SecondaryFakeTTL   int32
+	Summary            string
+}
+
+// DiagnoseYouTube runs a fast (~1.5s) TSPU diagnostic & TCP hop-count TTL calibration.
+func DiagnoseYouTube(protector Protector) *DiagResult {
+	r := router.New(router.Config{}, protector, nil)
+	protectFn := func(fd int32) bool {
+		if protector == nil {
+			return true
+		}
+		return protector.Protect(fd)
+	}
+	rep := diag.Run(context.Background(), protectFn, r.ProtectedDial)
+	return &DiagResult{
+		YoutubeIP:          rep.YoutubeIP,
+		TcpReachable:       rep.TcpReachable,
+		TcpLatencyMs:       rep.TcpLatencyMs,
+		DirectTlsWorks:     rep.DirectTlsWorks,
+		WhiteSniWorks:      rep.WhiteSniWorks,
+		WhiteSniDomain:     rep.WhiteSniDomain,
+		ServerHops:         int32(rep.ServerHops),
+		RecommendedFakeTTL: int32(rep.RecommendedFakeTTL),
+		SecondaryFakeTTL:   int32(rep.SecondaryFakeTTL),
+		Summary:            rep.Summary,
+	}
+}
 
 // GenerateWarpKeyPairJson returns {"private_key":"...","public_key":"..."} in base64.
 func GenerateWarpKeyPairJson() (string, error) {

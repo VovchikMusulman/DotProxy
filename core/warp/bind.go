@@ -3,6 +3,7 @@ package warp
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"math/big"
@@ -12,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/crypto/blake2s"
+	"golang.org/x/crypto/curve25519"
 	"golang.zx2c4.com/wireguard/conn"
 )
 
@@ -31,27 +34,71 @@ func (e *udpEndpoint) SrcIP() netip.Addr   { return netip.Addr{} }
 
 // awgBind implements wireguard-go's conn.Bind with:
 // 1. Android VpnService.protect(fd) on the underlying IPv4 UDP socket.
-// 2. Cloudflare WARP 3-byte client_id stamping on outbound WG frames & zeroing on inbound frames.
-// 3. AmneziaWG-compatible UDP junk train (Jc=5, Jmin=54, Jmax=380 + QUIC-like decoy header)
+// 2. Cloudflare WARP 3-byte client_id stamping WITH cryptographic BLAKE2s mac1 recomputation
+//    on BOTH outbound (peerMac1Key) and inbound (localMac1Key) handshake packets.
+// 3. AmneziaWG-compatible UDP junk train (Jc=4, Jmin=50, Jmax=320 + QUIC decoy header)
 //    before every WireGuard Type-1 Handshake Initiation packet to bypass TSPU WireGuard DPI.
 type awgBind struct {
-	mu       sync.Mutex
-	udpConn  *net.UDPConn
-	protect  ProtectFunc
-	clientID [3]byte
-	jc       int
-	jmin     int
-	jmax     int
+	mu           sync.Mutex
+	udpConn      *net.UDPConn
+	protect      ProtectFunc
+	clientID     [3]byte
+	hasClientID  bool
+	peerMac1Key  [blake2s.Size]byte
+	hasPeerMac1  bool
+	localMac1Key [blake2s.Size]byte
+	hasLocalMac1 bool
+	useJunk      bool
+	jc           int
+	jmin         int
+	jmax         int
 }
 
-func newAwgBind(protect ProtectFunc, clientID [3]byte) *awgBind {
-	return &awgBind{
-		protect:  protect,
-		clientID: clientID,
-		jc:       5,
-		jmin:     54,
-		jmax:     380,
+func computeMac1Key(pubKey []byte) ([blake2s.Size]byte, bool) {
+	var out [blake2s.Size]byte
+	if len(pubKey) != 32 {
+		return out, false
 	}
+	h, err := blake2s.New256(nil)
+	if err != nil {
+		return out, false
+	}
+	_, _ = h.Write([]byte("mac1----"))
+	_, _ = h.Write(pubKey)
+	h.Sum(out[:0])
+	return out, true
+}
+
+func recomputePacketMac1(pkt []byte, mac1Key [blake2s.Size]byte) {
+	if (pkt[0] == 1 && len(pkt) == 148) || (pkt[0] == 2 && len(pkt) == 92) {
+		smac2 := len(pkt) - blake2s.Size128
+		smac1 := smac2 - blake2s.Size128
+		if mac, err := blake2s.New128(mac1Key[:]); err == nil {
+			_, _ = mac.Write(pkt[:smac1])
+			mac.Sum(pkt[smac1:smac1])
+		}
+	}
+}
+
+func newAwgBind(protect ProtectFunc, clientID [3]byte, privKeyBase64 string, peerPubKeyBase64 string, useJunk bool) *awgBind {
+	b := &awgBind{
+		protect:     protect,
+		clientID:    clientID,
+		hasClientID: clientID != [3]byte{0, 0, 0},
+		useJunk:     useJunk,
+		jc:          4,
+		jmin:        50,
+		jmax:        320,
+	}
+	if rawPeer, err := base64.StdEncoding.DecodeString(peerPubKeyBase64); err == nil && len(rawPeer) == 32 {
+		b.peerMac1Key, b.hasPeerMac1 = computeMac1Key(rawPeer)
+	}
+	if rawPriv, err := base64.StdEncoding.DecodeString(privKeyBase64); err == nil && len(rawPriv) == 32 {
+		if localPub, err := curve25519.X25519(rawPriv, curve25519.Basepoint); err == nil {
+			b.localMac1Key, b.hasLocalMac1 = computeMac1Key(localPub)
+		}
+	}
+	return b
 }
 
 func (b *awgBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -93,11 +140,15 @@ func (b *awgBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		if err != nil {
 			return 0, err
 		}
-		// Zero out Cloudflare WARP 3 reserved client_id bytes so wireguard-go accepts the frame.
-		if n >= 4 && packets[0][0] >= 1 && packets[0][0] <= 4 {
-			packets[0][1] = 0
-			packets[0][2] = 0
-			packets[0][3] = 0
+		pkt := packets[0][:n]
+		// Zero out Cloudflare WARP 3 reserved client_id bytes and update mac1 so wireguard-go accepts Type 1/2/4 frames.
+		if n >= 4 && pkt[0] >= 1 && pkt[0] <= 4 && (pkt[1] != 0 || pkt[2] != 0 || pkt[3] != 0) {
+			pkt[1] = 0
+			pkt[2] = 0
+			pkt[3] = 0
+			if b.hasLocalMac1 {
+				recomputePacketMac1(pkt, b.localMac1Key)
+			}
 		}
 		sizes[0] = n
 		eps[0] = &udpEndpoint{dst: addr}
@@ -149,17 +200,18 @@ func (b *awgBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		}
 
 		// Before every WireGuard Type-1 Handshake Initiation (148 bytes), send AmneziaWG UDP obfuscation train
-		if len(pkt) == 148 && pkt[0] == 1 {
+		if b.useJunk && len(pkt) == 148 && pkt[0] == 1 {
 			b.sendAmneziaJunkTrain(uc, dstAddr)
 		}
 
-		// Stamp Cloudflare WARP 3-byte client_id into reserved header bytes [1..3]
-		if len(pkt) >= 4 && pkt[0] >= 1 && pkt[0] <= 4 {
+		if b.hasClientID && b.hasPeerMac1 && len(pkt) >= 4 && pkt[0] >= 1 && pkt[0] <= 4 {
 			out := make([]byte, len(pkt))
 			copy(out, pkt)
 			out[1] = b.clientID[0]
 			out[2] = b.clientID[1]
 			out[3] = b.clientID[2]
+			recomputePacketMac1(out, b.peerMac1Key)
+
 			if _, err := uc.WriteToUDP(out, dstAddr); err != nil {
 				return err
 			}
@@ -184,14 +236,12 @@ func (b *awgBind) sendAmneziaJunkTrain(uc *net.UDPConn, dst *net.UDPAddr) {
 		junk := make([]byte, sz)
 		_, _ = rand.Read(junk)
 		if i == 0 && sz > 16 {
-			// First packet mimics a QUIC long-header frame so TSPU flow classifiers ignore subsequent UDP
 			junk[0] = 0xc3
 			junk[1] = 0x00
 			junk[2] = 0x00
 			junk[3] = 0x00
 			junk[4] = 0x01
 		} else if junk[0] >= 1 && junk[0] <= 4 {
-			// Avoid accidentally matching WireGuard message types 1..4
 			junk[0] |= 0x80
 		}
 		_, _ = uc.WriteToUDP(junk, dst)

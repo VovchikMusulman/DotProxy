@@ -21,19 +21,19 @@ import (
 const DefaultWarpPeerPublicKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
 
 // Curated diverse Cloudflare WARP IPv4 endpoints across different /24 subnets and UDP ports
-// (ports 2408, 500, 1701, 4500, 854, 894, 3478) to maximize TSPU reachability on Russian ISPs.
+// (2408, 500, 1701, 4500, 854, 894, 3478, 53) to maximize TSPU reachability on Russian ISPs.
 var candidateEndpoints = []string{
 	"162.159.192.1:2408",
-	"162.159.192.9:500",
-	"188.114.97.3:2408",
+	"188.114.97.3:500",
 	"188.114.98.224:4500",
-	"188.114.96.1:1701",
-	"188.114.99.224:500",
-	"162.159.193.10:2408",
 	"162.159.195.4:854",
+	"188.114.96.1:1701",
+	"188.114.99.224:2408",
+	"162.159.193.10:500",
 	"188.114.97.12:894",
 	"188.114.98.10:3478",
 	"162.159.192.70:4500",
+	"162.159.192.9:53",
 	"188.114.96.145:500",
 }
 
@@ -43,7 +43,7 @@ type AccountConfig struct {
 	PeerPublicKeyBase64 string
 	ClientIDBase64      string
 	LocalAddressV4      string // e.g. "172.16.0.2"
-	PreferredEndpoint   string // e.g. "188.114.97.3:2408"
+	PreferredEndpoint   string // e.g. "188.114.97.3:500"
 }
 
 // Tunnel is a running userspace Cloudflare WARP + AmneziaWG tunnel.
@@ -108,9 +108,8 @@ func (t *Tunnel) DialContext(ctx context.Context, network, addr string) (net.Con
 	return t.netTun.DialContextTCP(ctx, ip, uint16(portNum))
 }
 
-// ConnectAndVerify finds a working Cloudflare WARP endpoint (trying PreferredEndpoint first,
-// then scanning candidateEndpoints), establishes the AmneziaWG-obfuscated WireGuard session,
-// and verifies real HTTPS connectivity to Instagram inside the tunnel.
+// ConnectAndVerify races candidate Cloudflare WARP endpoints in parallel batches of 4,
+// returning the fastest working AmneziaWG-obfuscated tunnel in ~2-4 seconds.
 func ConnectAndVerify(
 	ctx context.Context,
 	acct AccountConfig,
@@ -146,7 +145,6 @@ func ConnectAndVerify(
 	}
 	clientID := decodeClientID(acct.ClientIDBase64)
 
-	// Build ordered endpoint list: preferred first, then diverse candidates
 	var endpoints []string
 	if pref := strings.TrimSpace(acct.PreferredEndpoint); pref != "" {
 		if _, pErr := netip.ParseAddrPort(pref); pErr == nil {
@@ -160,33 +158,84 @@ func ConnectAndVerify(
 		endpoints = append(endpoints, ep)
 	}
 
+	const batchSize = 4
 	var lastErr error
-	for _, ep := range endpoints {
+
+	for start := 0; start < len(endpoints); start += batchSize {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
 		}
-
-		tun, tErr := trySingleEndpoint(ctx, privHex, peerHex, clientID, localAddr, ep, protect, resolve)
-		if tErr == nil {
-			if logFn != nil {
-				logFn(fmt.Sprintf("WARP+AWG подключён через %s", ep))
-			}
-			return tun, nil
+		end := start + batchSize
+		if end > len(endpoints) {
+			end = len(endpoints)
 		}
-		lastErr = tErr
+		batch := endpoints[start:end]
+
+		bCtx, bCancel := context.WithTimeout(ctx, 4200*time.Millisecond)
+		type raceRes struct {
+			tun *Tunnel
+			err error
+		}
+		resCh := make(chan raceRes, len(batch))
+		for _, ep := range batch {
+			epCopy := ep
+			go func() {
+				t, tErr := trySingleEndpoint(
+					bCtx,
+					privHex,
+					peerHex,
+					acct.PrivateKeyBase64,
+					acct.PeerPublicKeyBase64,
+					clientID,
+					localAddr,
+					epCopy,
+					true,
+					protect,
+					resolve,
+				)
+				resCh <- raceRes{tun: t, err: tErr}
+			}()
+		}
+
+		var winner *Tunnel
+		for i := 0; i < len(batch); i++ {
+			r := <-resCh
+			if r.tun != nil {
+				if winner == nil {
+					winner = r.tun
+					bCancel() // cancel slower endpoints in this batch
+				} else {
+					r.tun.Close()
+				}
+			} else if r.err != nil {
+				lastErr = r.err
+			}
+		}
+		bCancel()
+
+		if winner != nil {
+			if logFn != nil {
+				logFn(fmt.Sprintf("WARP+AWG подключён через %s", winner.Endpoint()))
+			}
+			return winner, nil
+		}
 	}
-	return nil, fmt.Errorf("WARP endpoints unreachable: %w", lastErr)
+
+	return nil, fmt.Errorf("все эндпоинты WARP недоступны (%v)", lastErr)
 }
 
 func trySingleEndpoint(
 	ctx context.Context,
 	privHex string,
 	peerHex string,
+	privB64 string,
+	peerB64 string,
 	clientID [3]byte,
 	localAddr netip.Addr,
 	endpoint string,
+	useJunk bool,
 	protect ProtectFunc,
 	resolve func(ctx context.Context, host string) (net.IP, error),
 ) (*Tunnel, error) {
@@ -194,7 +243,7 @@ func trySingleEndpoint(
 	if err != nil {
 		return nil, err
 	}
-	bind := newAwgBind(protect, clientID)
+	bind := newAwgBind(protect, clientID, privB64, peerB64, useJunk)
 	logger := device.NewLogger(device.LogLevelSilent, "")
 	dev := device.NewDevice(nt, bind, logger)
 
@@ -223,17 +272,15 @@ func trySingleEndpoint(
 		resolve:  resolve,
 	}
 
-	// Verify the WireGuard handshake + TCP inside tunnel actually works (3.2s budget per endpoint)
-	vCtx, cancel := context.WithTimeout(ctx, 3200*time.Millisecond)
+	vCtx, cancel := context.WithTimeout(ctx, 3800*time.Millisecond)
 	defer cancel()
 
-	// Test real TCP+TLS handshake to 1.1.1.1 inside WARP tunnel
 	tr := &http.Transport{
 		DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
 			return tun.DialContext(c, network, addr)
 		},
 		TLSClientConfig:     &tls.Config{ServerName: "cloudflare-dns.com", MinVersion: tls.VersionTLS12},
-		TLSHandshakeTimeout: 2500 * time.Millisecond,
+		TLSHandshakeTimeout: 3000 * time.Millisecond,
 		DisableKeepAlives:   true,
 	}
 	client := &http.Client{Transport: tr}
