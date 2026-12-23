@@ -15,7 +15,7 @@ import (
 
 type ProtectFunc func(fd int32) bool
 
-type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+type DialFunc = doh.DialFunc
 
 type Report struct {
 	YoutubeIP          string
